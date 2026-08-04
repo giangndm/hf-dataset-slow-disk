@@ -49,13 +49,14 @@ def main() -> None:
     ).shuffle(seed=SEED)
 
     try:
-        for batch_idx in range(NUM_BATCHES):
-            batch = dataset.get()
+        for batch_idx, batch in enumerate(dataset):
             print(f"\nbatch={batch_idx + 1}/{NUM_BATCHES} size={len(batch['transcription'])}")
             for sample_idx, (source, transcription) in enumerate(
                 zip(batch["source"], batch["transcription"], strict=True)
             ):
                 print(f"  [{sample_idx}] {source}: {transcription}")
+            if batch_idx + 1 >= NUM_BATCHES:
+                break
     finally:
         dataset.close()
         vivoice.close()

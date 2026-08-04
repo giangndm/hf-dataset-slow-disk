@@ -28,14 +28,11 @@ def main() -> None:
     )
     total_samples = 0
     total_get_time = 0.0
+    get_started = time.perf_counter()
 
     try:
-        for batch_idx in range(NUM_BATCHES):
-            # Simulate one second of model work while workers fill the buffer.
-            time.sleep(TRAINING_SECONDS)
-            started = time.perf_counter()
-            batch = dataset.get()
-            get_time = time.perf_counter() - started
+        for batch_idx, batch in enumerate(dataset):
+            get_time = time.perf_counter() - get_started
 
             total_samples += len(batch[dataset.column_names[0]])
             total_get_time += get_time
@@ -46,6 +43,12 @@ def main() -> None:
                 f"last_get={get_time * 1_000:.2f}ms "
                 f"get_throughput={throughput:.2f} samples/s"
             )
+            if batch_idx + 1 >= NUM_BATCHES:
+                break
+
+            # Simulate model work while background workers refill the buffer.
+            time.sleep(TRAINING_SECONDS)
+            get_started = time.perf_counter()
     finally:
         dataset.close()
 

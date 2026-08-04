@@ -31,7 +31,12 @@ class PrefetchLoader:
         self.parquet_buffer_size = parquet_buffer_size
         self._context = multiprocessing.get_context("spawn")
         self._prepared = self._context.Queue(maxsize=parquet_buffer_size)
-        self._results = self._context.Queue(maxsize=buffer_size)
+        # Keep the transport queue unbounded so the worker holding the next
+        # required sequence can always report progress. Out-of-order payloads
+        # are still bounded by ``_reorder_slots`` below; bounding both objects
+        # can deadlock when future sequences fill the queue before the expected
+        # worker gets a chance to publish its fragment.
+        self._results = self._context.Queue()
         self._workers: list[Any] = []
         self._finished_workers = 0
         self._closed = False

@@ -534,6 +534,24 @@ class Dataset:
         return [self._row(index) for index in indices]
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
+        """Yield prefetched batches with natural ``for batch in dataset`` syntax.
+
+        Yields:
+            Column-oriented batches containing ``batch_size`` samples, except
+            for the final batch of the epoch.
+
+        Notes:
+            Iteration starts the lazy background pipeline. Use
+            :meth:`iter_rows` when individual row dictionaries are required.
+        """
+        yield from self.iter_batches()
+
+    def iter_rows(self) -> Iterator[dict[str, Any]]:
+        """Yield individual rows synchronously in deterministic dataset order.
+
+        This method uses the one-chunk synchronous cache and does not consume
+        the background batch iterator.
+        """
         for index in range(len(self)):
             yield self._row(index)
 

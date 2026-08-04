@@ -1,5 +1,29 @@
 # Concatenated Dataset Design
 
+## Design Philosophy
+
+Concat behaves as one dataset, not as a collection of independently running
+loaders. Input datasets contribute immutable source metadata, while the concat
+object owns one lazy downloader, one worker pool, and one bounded output
+pipeline. This keeps resource use controlled even when the source count grows.
+
+Algorithmically, each source exposes a logical batch-size-one cursor over its
+own deterministic chunk-local order. A counter-based weighted selector chooses
+one source for every global sample using a Fenwick tree of remaining row
+counts. Selection is without replacement, so source proportions emerge from
+their real sizes and every row appears exactly once. Per-source transforms
+normalize rows before the global batch assembler consumes them.
+
+For I/O, physical Parquet row groups remain atomic. Workers decode whole chunks
+into bounded per-source queues; selecting a different source consumes an
+already prepared logical row rather than issuing a random disk read. Only
+shards needed by the upcoming selector window are resolved through the shared
+Hugging Face cache. Resume replays source choices in memory and seeks each
+source cursor independently before any I/O begins.
+
+See also [slow-disk runtime](slow_disk.md) and
+[deterministic shuffle and resume](shuffle.md).
+
 ## Status
 
 Implemented. General manifests, concat source specs, transforms, lazy workers,
@@ -43,10 +67,10 @@ input dataset.
 - Implicit audio resampling.
 - Simultaneously retaining decoded data from an unbounded number of chunks.
 
-Globally mixing individual samples while reading every physical chunk once is
-incompatible with strict locality and bounded memory. The design therefore
-uses physical chunks as atomic scheduling units and shuffles rows only inside
-their own chunks.
+Global batches may mix sources, but rows within each source still follow that
+source's chunk-local order. Physical chunks remain atomic I/O units and decoded
+per-source queues bridge the difference between chunk reads and sample-level
+source selection.
 
 ## Public API
 
@@ -66,7 +90,7 @@ dataset.set_epoch(3)
 dataset.set_batch_idx(12_000)
 
 try:
-    for batch in dataset.iter_batches():
+    for batch in dataset:
         train_step(batch)
 finally:
     dataset.close()
@@ -77,11 +101,19 @@ finally:
 ```python
 len(dataset)
 dataset.get()
-dataset.iter_batches()
+dataset.iter_batches()  # Explicit alias for iterating batches.
+dataset.iter_rows()     # Synchronous individual rows.
 dataset.shuffle(seed)
 dataset.set_epoch(epoch)
 dataset.set_batch_idx(batch_idx)
 dataset.close()
+```
+
+Natural iteration yields mixed batches for both dataset types:
+
+```python
+for batch in dataset:
+    train_step(batch)
 ```
 
 The following configuration and state must also remain available:

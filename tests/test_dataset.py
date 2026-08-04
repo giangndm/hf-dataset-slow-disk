@@ -87,7 +87,7 @@ def test_one_chunk_cache_and_chunk_local_shuffle(tmp_path, monkeypatch):
 
     monkeypatch.setattr(dataset, "_read_chunk", original)
     dataset.shuffle(seed=7)
-    values = [row["id"] for row in dataset]
+    values = [row["id"] for row in dataset.iter_rows()]
     assert set(values) == set(range(12))
     for start in range(0, 12, 4):
         block = set(values[start : start + 4])
@@ -133,6 +133,18 @@ def test_workers_start_only_when_batch_iteration_begins(tmp_path):
     assert dataset._prefetch_loader is None
     assert len(next(batches)["id"]) == 3
     assert dataset._prefetch_loader is not None
+    dataset.close()
+
+
+def test_natural_iteration_yields_batches_and_iter_rows_yields_samples(tmp_path):
+    dataset = Dataset.from_parquet(
+        _parquet(tmp_path), decode_audio=False, batch_size=5, num_workers=1
+    )
+    batches = list(dataset)
+    assert [len(batch["id"]) for batch in batches] == [5, 5, 2]
+
+    dataset.set_epoch(0)
+    assert [row["id"] for row in dataset.iter_rows()] == list(range(12))
     dataset.close()
 
 
@@ -472,7 +484,7 @@ def test_concat_shuffle_mixes_samples_by_remaining_row_ratio_and_resumes(tmp_pat
         combined.set_batch_idx(batch_idx)
         rows = [
             (sample_id, source)
-            for batch in combined.iter_batches()
+            for batch in combined
             for sample_id, source in zip(batch["id"], batch["source"], strict=True)
         ]
         combined.close()

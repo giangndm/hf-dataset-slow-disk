@@ -10,7 +10,9 @@ def main() -> None:
         data_files="**/*.parquet",
     ).shuffle(seed=42)
     try:
-        print(dataset.get())
+        for batch_idx, batch in enumerate(dataset):
+            print(f"batch={batch_idx}: {batch}")
+            break
         print(f"rows={len(dataset)}, chunks={len(dataset.chunks)}")
     finally:
         dataset.close()
