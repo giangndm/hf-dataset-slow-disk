@@ -1,6 +1,7 @@
 import io
 import json
 import queue
+import threading
 import time
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ import pytest
 from hf_dataset_slow_disk import Audio, Dataset, DatasetDict, concatenate_datasets, load_dataset
 from hf_dataset_slow_disk import dataset as dataset_module
 from hf_dataset_slow_disk.parquet_preparer import ParquetPreparer, _group_chunks_by_file
+from hf_dataset_slow_disk.batch_preparer import _acquire_reorder_slot
 
 
 def _wav() -> bytes:
@@ -535,3 +537,46 @@ def test_parquet_preparer_error_cannot_deadlock_close():
     time.sleep(0.05)
     preparer.close()
     assert not preparer._thread.is_alive()
+
+
+def test_reorder_wait_stops_when_sequence_becomes_expected():
+    class ExpectedSequence:
+        value = 0
+
+        def __init__(self):
+            self.lock = threading.Lock()
+
+        def get_lock(self):
+            return self.lock
+
+    class SaturatedSlots:
+        def __init__(self):
+            self.waiting = threading.Event()
+            self.semaphore = threading.BoundedSemaphore(1)
+            self.semaphore.acquire()
+
+        def acquire(self, timeout=None):
+            self.waiting.set()
+            return self.semaphore.acquire(timeout=timeout)
+
+        def release(self):
+            self.semaphore.release()
+
+    expected = ExpectedSequence()
+    slots = SaturatedSlots()
+    acquired = []
+    worker = threading.Thread(
+        target=lambda: acquired.append(_acquire_reorder_slot(1, slots, expected)),
+        daemon=True,
+    )
+    worker.start()
+    assert slots.waiting.wait(timeout=1)
+    assert worker.is_alive()
+
+    with expected.get_lock():
+        expected.value = 1
+    worker.join(timeout=0.5)
+
+    assert not worker.is_alive()
+    assert acquired == [False]
+    slots.release()

@@ -9,6 +9,20 @@ from .dataset import Dataset
 from .parquet_preparer import PreparedParquet
 
 
+def _acquire_reorder_slot(sequence: int, reorder_slots: Any, expected_sequence: Any) -> bool:
+    """Reserve one future-fragment slot unless this sequence becomes expected."""
+    while True:
+        with expected_sequence.get_lock():
+            if sequence == expected_sequence.value:
+                return False
+        if reorder_slots.acquire(timeout=0.05):
+            with expected_sequence.get_lock():
+                if sequence == expected_sequence.value:
+                    reorder_slots.release()
+                    return False
+            return True
+
+
 def batch_rows(rows: list[dict[str, Any]], columns: list[str]) -> dict[str, list[Any]]:
     """Convert row-oriented records into one column-oriented batch."""
     return {column: [row[column] for row in rows] for column in columns}
@@ -42,10 +56,9 @@ def fill_batch_buffer(
                 fragments = 0
                 for start in range(0, len(rows), batch_size):
                     payload = batch_rows(rows[start : start + batch_size], dataset.column_names)
-                    with expected_sequence.get_lock():
-                        uses_reorder_slot = scheduled.sequence != expected_sequence.value
-                    if uses_reorder_slot:
-                        reorder_slots.acquire()
+                    uses_reorder_slot = _acquire_reorder_slot(
+                        scheduled.sequence, reorder_slots, expected_sequence
+                    )
                     result_queue.put(
                         (
                             "fragment",
