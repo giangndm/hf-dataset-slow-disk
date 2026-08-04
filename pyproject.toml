@@ -1,0 +1,43 @@
+[project]
+name = "hf-dataset-slow-disk"
+version = "0.1.0"
+description = "Hugging Face-style lazy Parquet datasets optimized for slow disks"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Giang Nguyen" }]
+keywords = ["huggingface", "dataset", "parquet", "slow-disk", "machine-learning"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "filelock>=3.16",
+    "huggingface-hub>=0.28",
+    "numpy>=1.26",
+    "pyarrow>=17",
+    "soundfile>=0.12",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project.urls]
+Repository = "https://github.com/giangndm/hf-dataset-slow-disk"
+Issues = "https://github.com/giangndm/hf-dataset-slow-disk/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hf_dataset_slow_disk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
