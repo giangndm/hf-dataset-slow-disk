@@ -1,4 +1,5 @@
 import io
+import json
 import queue
 import time
 from types import SimpleNamespace
@@ -9,15 +10,33 @@ import soundfile as sf
 import numpy as np
 import pytest
 
-from hf_dataset_slow_disk import Audio, Dataset, DatasetDict, load_dataset
+from hf_dataset_slow_disk import Audio, Dataset, DatasetDict, concatenate_datasets, load_dataset
 from hf_dataset_slow_disk import dataset as dataset_module
-from hf_dataset_slow_disk.parquet_preparer import ParquetPreparer
+from hf_dataset_slow_disk.parquet_preparer import ParquetPreparer, _group_chunks_by_file
 
 
 def _wav() -> bytes:
     buffer = io.BytesIO()
     sf.write(buffer, np.zeros(160, dtype=np.float32), 16_000, format="WAV")
     return buffer.getvalue()
+
+
+def _rename_text(row):
+    """Process-pickleable test transform for heterogeneous concat schemas."""
+    return {"audio": row["audio"], "transcription": row["text"]}
+
+
+def _keep_transcription(row):
+    """Process-pickleable identity projection for normalized speech rows."""
+    return {"audio": row["audio"], "transcription": row["transcription"]}
+
+
+def _mark_source_a(row):
+    return {"id": row["id"], "source": "a"}
+
+
+def _mark_source_b(row):
+    return {"id": row["id"], "source": "b"}
 
 
 def _parquet(tmp_path):
@@ -101,6 +120,22 @@ def test_process_prefetch_fills_bounded_batch_buffer(tmp_path):
     assert all(batch["audio"][0]["sampling_rate"] == 16_000 for batch in batches)
 
 
+def test_workers_start_only_when_batch_iteration_begins(tmp_path):
+    dataset = Dataset.from_parquet(_parquet(tmp_path), decode_audio=False, batch_size=3)
+    assert dataset._prefetch_loader is None
+
+    dataset.shuffle(seed=5)
+    dataset.set_epoch(2)
+    dataset.set_batch_idx(1)
+    assert dataset._prefetch_loader is None
+
+    batches = dataset.iter_batches()
+    assert dataset._prefetch_loader is None
+    assert len(next(batches)["id"]) == 3
+    assert dataset._prefetch_loader is not None
+    dataset.close()
+
+
 def test_hub_metadata_manifest_avoids_second_footer_scan(tmp_path, monkeypatch):
     parquet_path = _parquet(tmp_path)
     remote_path = "datasets/org/repo@abc/data/train.parquet"
@@ -135,12 +170,80 @@ def test_hub_metadata_manifest_avoids_second_footer_scan(tmp_path, monkeypatch):
         max_samples=6,
         filesystem=filesystem,
     )
+    larger_view = dataset_module._load_or_create_hub_manifest(
+        repo_id="org/repo",
+        revision="abc",
+        patterns=["data/train*.parquet"],
+        prefix="datasets/org/repo@abc",
+        max_samples=10,
+        filesystem=filesystem,
+    )
     assert first == second
     assert filesystem.glob_calls == 1
     assert first[0][0].path == "data/train.parquet"
+    assert sum(chunk.rows for chunk in first[0]) == 6
+    assert sum(chunk.rows for chunk in larger_view[0]) == 10
+    manifest = json.loads(manifest_path.read_text())
+    entry = next(iter(manifest["entries"].values()))
+    assert entry["total_rows"] == 12
+    assert sum(chunk["rows"] for chunk in entry["chunks"]) == 12
+    assert "max_samples" not in entry
 
 
-def test_remote_chunk_uses_standard_huggingface_cache(monkeypatch, tmp_path):
+def test_hub_manifest_resumes_after_interrupted_footer_scan(tmp_path, monkeypatch, caplog):
+    first_path = tmp_path / "first.parquet"
+    second_path = tmp_path / "second.parquet"
+    pq.write_table(pa.table({"id": list(range(4))}), first_path, row_group_size=2)
+    pq.write_table(pa.table({"id": list(range(4, 10))}), second_path, row_group_size=3)
+    prefix = "datasets/org/resume@commit"
+    remote_paths = [f"{prefix}/data/first.parquet", f"{prefix}/data/second.parquet"]
+    manifest_path = tmp_path / "org--resume.json"
+    monkeypatch.setattr(dataset_module, "_manifest_path", lambda _: manifest_path)
+
+    class Filesystem:
+        glob_calls = 0
+        open_calls = []
+        fail_second_once = True
+
+        def glob(self, pattern):
+            self.glob_calls += 1
+            return remote_paths
+
+        def open(self, path, mode):
+            self.open_calls.append(path)
+            if path == remote_paths[1] and self.fail_second_once:
+                self.fail_second_once = False
+                raise OSError("temporary footer failure")
+            local_path = first_path if path == remote_paths[0] else second_path
+            return local_path.open(mode)
+
+    filesystem = Filesystem()
+    options = {
+        "repo_id": "org/resume",
+        "revision": "commit",
+        "patterns": ["data/*.parquet"],
+        "prefix": prefix,
+        "max_samples": None,
+        "filesystem": filesystem,
+    }
+    with pytest.raises(OSError, match="temporary footer failure"):
+        dataset_module._load_or_create_hub_manifest(**options)
+
+    partial = json.loads(manifest_path.read_text())
+    entry = next(iter(partial["entries"].values()))
+    assert entry["complete"] is False
+    assert entry["scanned_files"] == ["data/first.parquet"]
+
+    chunks, columns = dataset_module._load_or_create_hub_manifest(**options)
+    assert columns == ["id"]
+    assert sum(chunk.rows for chunk in chunks) == 10
+    assert filesystem.glob_calls == 1
+    assert filesystem.open_calls.count(remote_paths[0]) == 1
+    assert filesystem.open_calls.count(remote_paths[1]) == 2
+    assert "Resuming metadata cache" in caplog.text
+
+
+def test_remote_chunk_uses_standard_huggingface_cache(monkeypatch, tmp_path, caplog):
     cached_file = _parquet(tmp_path)
     calls = []
     monkeypatch.setattr(
@@ -164,6 +267,8 @@ def test_remote_chunk_uses_standard_huggingface_cache(monkeypatch, tmp_path):
             "library_name": "hf-dataset-slow-disk",
         }
     ]
+    assert "Preparing Parquet shard org/repo/data/train.parquet" in caplog.text
+    assert "Parquet shard ready:" in caplog.text
 
 
 def test_multiworker_output_is_deterministic_and_resumable(tmp_path):
@@ -219,6 +324,169 @@ def test_skip_batches_rejects_negative_count(tmp_path):
     with pytest.raises(ValueError, match="non-negative"):
         dataset.skip_batches(-1)
     dataset.close()
+
+
+def test_set_batch_idx_contract_including_partial_final_batch(tmp_path):
+    dataset = Dataset.from_parquet(
+        _parquet(tmp_path), decode_audio=False, max_samples=10, batch_size=4
+    )
+    dataset.set_epoch(0)
+    dataset.set_batch_idx(2)
+    assert [value for batch in dataset.iter_batches() for value in batch["id"]] == [8, 9]
+    assert dataset.batch_idx == 3
+
+    dataset.set_epoch(0)
+    dataset.set_batch_idx(3)
+    assert list(dataset.iter_batches()) == []
+    with pytest.raises(ValueError, match="between 0 and 3"):
+        dataset.set_batch_idx(4)
+    dataset.close()
+
+
+def test_grouping_preserves_nonconsecutive_artifact_order():
+    class FakeDataset:
+        batch_size = 8
+        _skip_batches = 0
+        _chunk_order = [0, 1, 2]
+        chunks = [
+            SimpleNamespace(path="a.parquet", rows=1),
+            SimpleNamespace(path="b.parquet", rows=1),
+            SimpleNamespace(path="a.parquet", rows=1),
+        ]
+
+        def _chunk_artifact_key(self, index):
+            return (self.chunks[index].path,)
+
+    groups = _group_chunks_by_file(FakeDataset())
+    assert [[chunk.chunk_index for chunk in group] for group in groups] == [[0], [1], [2]]
+
+
+def test_concat_is_deterministic_resumable_and_worker_independent(tmp_path):
+    left_dir = tmp_path / "left"
+    right_dir = tmp_path / "right"
+    left_dir.mkdir()
+    right_dir.mkdir()
+    left_path = left_dir / "samples.parquet"
+    right_path = right_dir / "samples.parquet"
+    pq.write_table(pa.table({"id": list(range(7)), "audio": [_wav()] * 7}), left_path, row_group_size=3)
+    pq.write_table(
+        pa.table({"id": list(range(100, 111)), "audio": [_wav()] * 11}),
+        right_path,
+        row_group_size=4,
+    )
+
+    def read(workers, batch_idx=0):
+        left = Dataset.from_parquet(left_path, decode_audio=False)
+        right = Dataset.from_parquet(right_path, decode_audio=False)
+        combined = concatenate_datasets(
+            [left, right], batch_size=4, num_workers=workers, buffer_size=3
+        ).shuffle(seed=91)
+        combined.set_epoch(2)
+        combined.set_batch_idx(batch_idx)
+        values = [value for batch in combined.iter_batches() for value in batch["id"]]
+        combined.close()
+        left.close()
+        right.close()
+        return values
+
+    baseline = read(1)
+    assert len(baseline) == 18
+    assert set(baseline) == set(range(7)) | set(range(100, 111))
+    assert read(3) == baseline
+    assert read(2, batch_idx=2) == baseline[8:]
+
+
+def test_nested_concat_matches_flat_concat(tmp_path):
+    paths = _parquet_shards(tmp_path)[:3]
+    sources = [Dataset.from_parquet(path, decode_audio=False, batch_size=2) for path in paths]
+    nested_child = concatenate_datasets(sources[:2], num_workers=1)
+    nested = concatenate_datasets([nested_child, sources[2]], num_workers=1).shuffle(seed=17)
+    flat = concatenate_datasets(sources, num_workers=1).shuffle(seed=17)
+    nested.set_epoch(4)
+    flat.set_epoch(4)
+    assert nested.fingerprint == flat.fingerprint
+    assert [batch["id"] for batch in nested.iter_batches()] == [
+        batch["id"] for batch in flat.iter_batches()
+    ]
+    nested.close()
+    flat.close()
+    nested_child.close()
+    for source in sources:
+        source.close()
+
+
+def test_concat_transform_fns_normalize_incompatible_schemas(tmp_path):
+    left_path = tmp_path / "left.parquet"
+    right_path = tmp_path / "right.parquet"
+    pq.write_table(
+        pa.table({"audio": [_wav()] * 3, "text": ["vi-0", "vi-1", "vi-2"]}),
+        left_path,
+        row_group_size=2,
+    )
+    pq.write_table(
+        pa.table({"audio": [_wav()] * 3, "transcription": ["en-0", "en-1", "en-2"]}),
+        right_path,
+        row_group_size=2,
+    )
+    left = Dataset.from_parquet(left_path, decode_audio=False)
+    right = Dataset.from_parquet(right_path, decode_audio=False)
+    combined = concatenate_datasets(
+        [left, right],
+        transform_fns=[_rename_text, _keep_transcription],
+        column_names=["audio", "transcription"],
+        batch_size=4,
+        num_workers=2,
+    )
+    assert left._prefetch_loader is None
+    assert right._prefetch_loader is None
+    batches = list(combined.iter_batches())
+    assert left._prefetch_loader is None
+    assert right._prefetch_loader is None
+    assert combined.column_names == ["audio", "transcription"]
+    assert {text for batch in batches for text in batch["transcription"]} == {
+        "vi-0", "vi-1", "vi-2", "en-0", "en-1", "en-2"
+    }
+    combined.close()
+    left.close()
+    right.close()
+
+
+def test_concat_shuffle_mixes_samples_by_remaining_row_ratio_and_resumes(tmp_path):
+    left_path = tmp_path / "large.parquet"
+    right_path = tmp_path / "small.parquet"
+    pq.write_table(pa.table({"id": list(range(925))}), left_path, row_group_size=100)
+    pq.write_table(pa.table({"id": list(range(10_000, 10_075))}), right_path, row_group_size=75)
+
+    def read(workers, batch_idx=0):
+        left = Dataset.from_parquet(left_path, audio_column=None, batch_size=8)
+        right = Dataset.from_parquet(right_path, audio_column=None, batch_size=8)
+        combined = concatenate_datasets(
+            [left, right],
+            transform_fns=[_mark_source_a, _mark_source_b],
+            column_names=["id", "source"],
+            batch_size=8,
+            num_workers=workers,
+            buffer_size=8,
+        ).shuffle(seed=42)
+        combined.set_epoch(3)
+        combined.set_batch_idx(batch_idx)
+        rows = [
+            (sample_id, source)
+            for batch in combined.iter_batches()
+            for sample_id, source in zip(batch["id"], batch["source"], strict=True)
+        ]
+        combined.close()
+        left.close()
+        right.close()
+        return rows
+
+    baseline = read(workers=1)
+    first_ten_batches = baseline[:80]
+    assert any(source == "b" for _, source in first_ten_batches)
+    assert sum(source == "a" for _, source in baseline) == 925
+    assert sum(source == "b" for _, source in baseline) == 75
+    assert read(workers=3) == baseline
+    assert read(workers=2, batch_idx=5) == baseline[40:]
 
 
 def test_repeated_skip_and_partial_max_samples_resume(tmp_path):

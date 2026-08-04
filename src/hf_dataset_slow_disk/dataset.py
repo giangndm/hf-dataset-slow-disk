@@ -6,6 +6,8 @@ import bisect
 import hashlib
 import io
 import json
+import logging
+import math
 import os
 import random
 import tempfile
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
 
 FileList = str | Path | Sequence[str | Path]
 DataFiles = FileList | Mapping[str, FileList] | None
+_LOGGER = logging.getLogger("hf_dataset_slow_disk")
+_MANIFEST_FORMAT_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -171,9 +175,9 @@ class Dataset:
         self._prefetch_loader: PrefetchLoader | None = None
         self._prefetch_enabled = False
         self._skip_batches = 0
+        self.batch_idx = 0
         self.set_epoch(0)
         self._prefetch_enabled = True
-        self._start_prefetch()
 
     @classmethod
     def from_parquet(
@@ -183,9 +187,6 @@ class Dataset:
         audio_column: str | None = "audio",
         decode_audio: bool = True,
         sampling_rate: int | None = None,
-        shuffle_chunks: bool = False,
-        shuffle_within_chunk: bool = False,
-        seed: int = 42,
         max_samples: int | None = None,
         batch_size: int = 8,
         num_workers: int = 1,
@@ -199,9 +200,6 @@ class Dataset:
             audio_column: Column to decode as audio, or ``None`` to disable it.
             decode_audio: Decode audio while materializing each chunk.
             sampling_rate: Optional required source sampling rate.
-            shuffle_chunks: Shuffle row-group order.
-            shuffle_within_chunk: Shuffle rows inside each row group.
-            seed: Base shuffle seed.
             max_samples: Expose at most this many rows from the file prefix.
             batch_size: Samples returned by integrated batch access.
             num_workers: Background Parquet read and audio decode processes.
@@ -230,9 +228,6 @@ class Dataset:
             audio_column=audio_column,
             decode_audio=decode_audio,
             sampling_rate=sampling_rate,
-            shuffle_chunks=shuffle_chunks,
-            shuffle_within_chunk=shuffle_within_chunk,
-            seed=seed,
             batch_size=batch_size,
             num_workers=num_workers,
             buffer_size=buffer_size,
@@ -253,9 +248,6 @@ class Dataset:
         audio_column: str | None = "audio",
         decode_audio: bool = True,
         sampling_rate: int | None = None,
-        shuffle_chunks: bool = False,
-        shuffle_within_chunk: bool = False,
-        seed: int = 42,
         batch_size: int = 8,
         num_workers: int = 1,
         buffer_size: int = 8,
@@ -276,9 +268,6 @@ class Dataset:
             audio_column: Column to decode as audio, or ``None`` to disable it.
             decode_audio: Decode audio while materializing each chunk.
             sampling_rate: Optional required source sampling rate.
-            shuffle_chunks: Shuffle row-group order.
-            shuffle_within_chunk: Shuffle rows inside each row group.
-            seed: Base shuffle seed.
             batch_size: Samples returned by integrated batch access.
             num_workers: Background Parquet read and audio decode processes.
             buffer_size: Maximum decoded batches waiting for the consumer.
@@ -317,9 +306,6 @@ class Dataset:
             audio_column=audio_column,
             decode_audio=decode_audio,
             sampling_rate=sampling_rate,
-            shuffle_chunks=shuffle_chunks,
-            shuffle_within_chunk=shuffle_within_chunk,
-            seed=seed,
             batch_size=batch_size,
             num_workers=num_workers,
             buffer_size=buffer_size,
@@ -335,7 +321,8 @@ class Dataset:
         from huggingface_hub import hf_hub_download
 
         assert self._repo_id is not None and self._revision is not None
-        return hf_hub_download(
+        _LOGGER.warning("Preparing Parquet shard %s/%s (Hub cache or download)", self._repo_id, path)
+        local_path = hf_hub_download(
             repo_id=self._repo_id,
             filename=path,
             repo_type="dataset",
@@ -343,6 +330,16 @@ class Dataset:
             token=self._token,
             library_name="hf-dataset-slow-disk",
         )
+        _LOGGER.warning("Parquet shard ready: %s", local_path)
+        return local_path
+
+    def _prepare_chunk(self, chunk_index: int) -> str:
+        """Resolve the Parquet artifact containing one logical chunk."""
+        return self._prepare_parquet(self.chunks[chunk_index].path)
+
+    def _chunk_artifact_key(self, chunk_index: int) -> tuple[Any, ...]:
+        """Return a stable cache identity used for consecutive task grouping."""
+        return (self._repo_id, self._revision, self.chunks[chunk_index].path)
 
     def _open(self, path: str) -> Any:
         return open(self._prepare_parquet(path), "rb")
@@ -399,6 +396,7 @@ class Dataset:
         """
         self.epoch = epoch
         self._skip_batches = 0
+        self.batch_idx = 0
         chunks_by_path: dict[str, list[int]] = {}
         path_order: list[str] = []
         for chunk_index, chunk in enumerate(self.chunks):
@@ -436,6 +434,34 @@ class Dataset:
         if batches < 0:
             raise ValueError("batches must be non-negative")
         self._skip_batches = batches
+        self.batch_idx = batches
+        self._restart_prefetch()
+        return self
+
+    def set_batch_idx(self, batch_idx: int) -> Dataset:
+        """Set the absolute index of the next batch returned in this epoch.
+
+        Args:
+            batch_idx: Zero-based next-batch index. ``0`` restarts the epoch;
+                ``ceil(len(dataset) / batch_size)`` represents an exhausted
+                epoch, including when the last batch is partial.
+
+        Returns:
+            This dataset instance with background prefetch restarted at the
+            requested deterministic position.
+
+        Raises:
+            ValueError: If the index is outside the current epoch.
+
+        Notes:
+            Restore checkpoints by calling :meth:`set_epoch` first and then
+            this method. Worker and buffer counts do not affect the position.
+        """
+        batch_count = math.ceil(len(self) / self.batch_size)
+        if not 0 <= batch_idx <= batch_count:
+            raise ValueError(f"batch_idx must be between 0 and {batch_count}, got {batch_idx}")
+        self._skip_batches = batch_idx
+        self.batch_idx = batch_idx
         self._restart_prefetch()
         return self
 
@@ -544,7 +570,11 @@ class Dataset:
         if self._prefetch_loader is None:
             self._start_prefetch()
         assert self._prefetch_loader is not None
-        return self._prefetch_loader.get(timeout=timeout)
+        batch = self._prefetch_loader.get(timeout=timeout)
+        self.batch_idx += 1
+        if not getattr(self, "_sample_mixing", False):
+            self._skip_batches = self.batch_idx
+        return batch
 
     def iter_batches(self) -> Iterator[dict[str, list[Any]]]:
         """Yield batches from the integrated background prefetch buffer."""
@@ -560,6 +590,12 @@ class Dataset:
         self._prefetch_enabled = True
         self._clear_sync_cache()
         self._filesystem = None
+        _LOGGER.warning(
+            "Starting dataset workers: workers=%d, batch_buffer=%d, parquet_buffer=%d",
+            self.num_workers,
+            self.buffer_size,
+            self.parquet_buffer_size,
+        )
         self._prefetch_loader = PrefetchLoader(
             self,
             batch_size=self.batch_size,
@@ -570,10 +606,11 @@ class Dataset:
 
     def _restart_prefetch(self) -> None:
         self._clear_sync_cache()
+        was_running = self._prefetch_loader is not None
         if self._prefetch_loader is not None:
             self._prefetch_loader.close()
             self._prefetch_loader = None
-        if self._prefetch_enabled:
+        if self._prefetch_enabled and was_running:
             self._start_prefetch()
 
     def _clear_sync_cache(self) -> None:
@@ -621,9 +658,6 @@ def load_dataset(
     audio_column: str | None = "audio",
     decode_audio: bool = True,
     sampling_rate: int | None = None,
-    shuffle_chunks: bool = False,
-    shuffle_within_chunk: bool = False,
-    seed: int = 42,
     batch_size: int = 8,
     num_workers: int = 1,
     buffer_size: int = 8,
@@ -651,9 +685,6 @@ def load_dataset(
         decode_audio: Decode audio when workers materialize a chunk.
         sampling_rate: Optional required source audio sampling rate. This does
             not perform resampling.
-        shuffle_chunks: Enable deterministic chunk-order shuffle immediately.
-        shuffle_within_chunk: Enable deterministic row shuffle inside chunks.
-        seed: Base shuffle seed.
         batch_size: Samples returned by each integrated ``get()`` call.
         num_workers: Background processes used for Parquet I/O and audio decode.
             The default is one worker.
@@ -679,9 +710,6 @@ def load_dataset(
         "audio_column": audio_column,
         "decode_audio": decode_audio,
         "sampling_rate": sampling_rate,
-        "shuffle_chunks": shuffle_chunks,
-        "shuffle_within_chunk": shuffle_within_chunk,
-        "seed": seed,
         "batch_size": batch_size,
         "num_workers": num_workers,
         "buffer_size": buffer_size,
@@ -725,13 +753,22 @@ def _inspect_parquet(
     remote: bool,
     max_samples: int | None,
     filesystem: Any | None = None,
+    progress_label: str | None = None,
 ) -> tuple[list[ParquetChunk], list[str]]:
     import pyarrow.parquet as pq
 
     remaining = max_samples
     chunks: list[ParquetChunk] = []
     columns: list[str] = []
-    for path in paths:
+    for file_index, path in enumerate(paths, start=1):
+        if progress_label is not None:
+            _LOGGER.warning(
+                "Building metadata cache for %s: scanning Parquet footer %d/%d (%s)",
+                progress_label,
+                file_index,
+                len(paths),
+                path.rsplit("/", 1)[-1],
+            )
         source = filesystem.open(path, "rb") if remote else open(path, "rb")
         with source:
             parquet = pq.ParquetFile(source)
@@ -756,9 +793,9 @@ def _manifest_path(repo_id: str) -> Path:
     return Path(HF_HOME) / "slow_disk_cache" / f"{safe_repo_id}.json"
 
 
-def _manifest_entry_key(revision: str, patterns: Sequence[str], max_samples: int | None) -> str:
+def _manifest_entry_key(revision: str, patterns: Sequence[str]) -> str:
     value = json.dumps(
-        {"revision": revision, "patterns": list(patterns), "max_samples": max_samples},
+        {"revision": revision, "patterns": list(patterns)},
         sort_keys=True,
     )
     return hashlib.sha256(value.encode()).hexdigest()
@@ -778,53 +815,140 @@ def _load_or_create_hub_manifest(
 
     manifest_path = _manifest_path(repo_id)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    entry_key = _manifest_entry_key(revision, patterns, max_samples)
+    entry_key = _manifest_entry_key(revision, patterns)
 
     with FileLock(f"{manifest_path}.lock"):
         manifest = _read_manifest(manifest_path, repo_id)
-        cached = manifest["entries"].get(entry_key)
-        if cached is not None:
-            chunks = [ParquetChunk(**chunk) for chunk in cached["chunks"]]
-            return chunks, list(cached["column_names"])
-
-        remote_paths = sorted(
-            {path for pattern in patterns for path in filesystem.glob(f"{prefix}/{pattern}")}
-        )
-        if not remote_paths:
-            raise FileNotFoundError(f"No Parquet files match {list(patterns)!r} in dataset {repo_id!r}")
-        remote_chunks, columns = _inspect_parquet(
-            remote_paths,
-            remote=True,
-            max_samples=max_samples,
-            filesystem=filesystem,
-        )
-        relative_chunks = [
-            ParquetChunk(
-                path=chunk.path.removeprefix(f"{prefix}/"),
-                row_group=chunk.row_group,
-                row_start=chunk.row_start,
-                rows=chunk.rows,
+        entry = manifest["entries"].get(entry_key)
+        if entry is not None and entry["complete"]:
+            cached = entry
+            physical_chunks = [ParquetChunk(**chunk) for chunk in cached["chunks"]]
+            _LOGGER.warning(
+                "Using metadata cache for %s@%s: %d files, %d chunks, %d samples",
+                repo_id,
+                revision[:12],
+                len(cached["files"]),
+                len(physical_chunks),
+                cached["total_rows"],
             )
-            for chunk in remote_chunks
-        ]
-        manifest["entries"][entry_key] = {
-            "revision": revision,
-            "patterns": list(patterns),
-            "max_samples": max_samples,
-            "column_names": columns,
-            "chunks": [chunk.__dict__ for chunk in relative_chunks],
-        }
+            return _limit_chunks(physical_chunks, max_samples), list(cached["column_names"])
+
+        if entry is None:
+            remote_paths = sorted(
+                {path for pattern in patterns for path in filesystem.glob(f"{prefix}/{pattern}")}
+            )
+            if not remote_paths:
+                raise FileNotFoundError(
+                    f"No Parquet files match {list(patterns)!r} in dataset {repo_id!r}"
+                )
+            entry = {
+                "revision": revision,
+                "patterns": list(patterns),
+                "column_names": [],
+                "files": [path.removeprefix(f"{prefix}/") for path in remote_paths],
+                "scanned_files": [],
+                "total_rows": 0,
+                "chunks": [],
+                "complete": False,
+            }
+            manifest["entries"][entry_key] = entry
+            _write_manifest(manifest_path, manifest)
+            _LOGGER.warning(
+                "Metadata cache miss for %s@%s; scanning %d Parquet footers",
+                repo_id,
+                revision[:12],
+                len(remote_paths),
+            )
+        else:
+            _LOGGER.warning(
+                "Resuming metadata cache for %s@%s: %d/%d files already scanned",
+                repo_id,
+                revision[:12],
+                len(entry["scanned_files"]),
+                len(entry["files"]),
+            )
+
+        scanned_files = set(entry["scanned_files"])
+        for file_index, relative_path in enumerate(entry["files"], start=1):
+            if relative_path in scanned_files:
+                continue
+            remote_path = f"{prefix}/{relative_path}"
+            _LOGGER.warning(
+                "Building metadata cache for %s@%s: scanning footer %d/%d (%s)",
+                repo_id,
+                revision[:12],
+                file_index,
+                len(entry["files"]),
+                relative_path,
+            )
+            file_chunks, columns = _inspect_parquet(
+                [remote_path], remote=True, max_samples=None, filesystem=filesystem
+            )
+            relative_chunks = [
+                ParquetChunk(
+                    path=relative_path,
+                    row_group=chunk.row_group,
+                    row_start=chunk.row_start,
+                    rows=chunk.rows,
+                )
+                for chunk in file_chunks
+            ]
+            if not entry["column_names"]:
+                entry["column_names"] = columns
+            entry["chunks"].extend(chunk.__dict__ for chunk in relative_chunks)
+            entry["scanned_files"].append(relative_path)
+            entry["total_rows"] += sum(chunk.rows for chunk in relative_chunks)
+            _write_manifest(manifest_path, manifest)
+            _LOGGER.warning(
+                "Metadata progress saved for %s: %d/%d files, %d chunks, %d samples",
+                repo_id,
+                len(entry["scanned_files"]),
+                len(entry["files"]),
+                len(entry["chunks"]),
+                entry["total_rows"],
+            )
+
+        entry["complete"] = True
         _write_manifest(manifest_path, manifest)
-        return relative_chunks, columns
+        physical_chunks = [ParquetChunk(**chunk) for chunk in entry["chunks"]]
+        _LOGGER.warning(
+            "Metadata cache ready for %s: %d files, %d chunks, %d samples (%s)",
+            repo_id,
+            len(entry["files"]),
+            len(physical_chunks),
+            entry["total_rows"],
+            manifest_path,
+        )
+        return _limit_chunks(physical_chunks, max_samples), list(entry["column_names"])
+
+
+def _limit_chunks(chunks: Sequence[ParquetChunk], max_samples: int | None) -> list[ParquetChunk]:
+    """Create a logical prefix view without changing cached physical metadata."""
+    if max_samples is None:
+        return list(chunks)
+    if max_samples <= 0:
+        raise ValueError("max_samples must be positive")
+    remaining = max_samples
+    limited: list[ParquetChunk] = []
+    for chunk in chunks:
+        if remaining == 0:
+            break
+        rows = min(chunk.rows, remaining)
+        limited.append(ParquetChunk(chunk.path, chunk.row_group, chunk.row_start, rows))
+        remaining -= rows
+    return limited
 
 
 def _read_manifest(path: Path, repo_id: str) -> dict[str, Any]:
     if not path.exists():
-        return {"format_version": 1, "dataset_id": repo_id, "entries": {}}
+        return {"format_version": _MANIFEST_FORMAT_VERSION, "dataset_id": repo_id, "entries": {}}
     with path.open(encoding="utf-8") as source:
         manifest = json.load(source)
-    if manifest.get("format_version") != 1 or manifest.get("dataset_id") != repo_id:
-        raise ValueError(f"Unsupported or mismatched slow-disk metadata cache: {path}")
+    if manifest.get("format_version") != _MANIFEST_FORMAT_VERSION:
+        _LOGGER.warning("Ignoring obsolete metadata cache format and rebuilding: %s", path)
+        return {"format_version": _MANIFEST_FORMAT_VERSION, "dataset_id": repo_id, "entries": {}}
+    if manifest.get("dataset_id") != repo_id:
+        raise ValueError(f"Mismatched slow-disk metadata cache: {path}")
     return manifest
 
 

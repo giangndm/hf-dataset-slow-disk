@@ -75,10 +75,10 @@ class ParquetPreparer:
 
     def _run(self) -> None:
         try:
-            for remote_path, chunks in _group_chunks_by_file(self.dataset):
+            for chunks in _group_chunks_by_file(self.dataset):
                 if self._stop.is_set():
                     return
-                local_path = self.dataset._prepare_parquet(remote_path)
+                local_path = self.dataset._prepare_chunk(chunks[0].chunk_index)
                 if not self._put(PreparedParquet(local_path, chunks)):
                     return
         except BaseException:
@@ -89,22 +89,41 @@ class ParquetPreparer:
                     return
 
 
-def _group_chunks_by_file(dataset: Dataset) -> list[tuple[str, tuple[ScheduledChunk, ...]]]:
-    """Apply resume skipping, then group scheduled chunks by local file."""
-    ordered_paths: list[str] = []
-    chunks_by_path: dict[str, list[ScheduledChunk]] = {}
+def _group_chunks_by_file(dataset: Dataset) -> list[tuple[ScheduledChunk, ...]]:
+    """Apply resume skipping and group only consecutive chunks by artifact.
+
+    Grouping non-consecutive chunks would change a global schedule such as
+    ``A, B, A`` into ``A, A, B``. Repeated artifacts are inexpensive because
+    Hugging Face's standard cache resolves later downloads locally.
+    """
+    groups: list[list[ScheduledChunk]] = []
+    current_key: tuple[Any, ...] | None = None
     rows_to_skip = dataset._skip_batches * dataset.batch_size
+    source_rows_to_skip = (
+        list(dataset._concat_consumed_rows)
+        if getattr(dataset, "_sample_mixing", False)
+        else None
+    )
     sequence = 0
     for chunk_index in dataset._chunk_order:
         chunk = dataset.chunks[chunk_index]
-        if rows_to_skip >= chunk.rows:
-            rows_to_skip -= chunk.rows
-            continue
-        path = dataset.chunks[chunk_index].path
-        if path not in chunks_by_path:
-            ordered_paths.append(path)
-            chunks_by_path[path] = []
-        chunks_by_path[path].append(ScheduledChunk(sequence, chunk_index, rows_to_skip))
+        if source_rows_to_skip is not None:
+            source_index = dataset._source_for_chunk(chunk_index)
+            chunk_skip = source_rows_to_skip[source_index]
+            if chunk_skip >= chunk.rows:
+                source_rows_to_skip[source_index] -= chunk.rows
+                continue
+            source_rows_to_skip[source_index] = 0
+        else:
+            chunk_skip = rows_to_skip
+            if rows_to_skip >= chunk.rows:
+                rows_to_skip -= chunk.rows
+                continue
+        key = dataset._chunk_artifact_key(chunk_index)
+        if key != current_key:
+            groups.append([])
+            current_key = key
+        groups[-1].append(ScheduledChunk(sequence, chunk_index, chunk_skip))
         sequence += 1
         rows_to_skip = 0
-    return [(path, tuple(chunks_by_path[path])) for path in ordered_paths]
+    return [tuple(group) for group in groups]

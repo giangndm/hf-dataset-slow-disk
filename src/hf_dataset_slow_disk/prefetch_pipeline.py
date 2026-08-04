@@ -36,12 +36,26 @@ class PrefetchLoader:
         self._finished_workers = 0
         self._closed = False
         self._pending = {column: [] for column in dataset.column_names}
-        self._fragments: dict[int, dict[int, tuple[dict[str, list[Any]], bool]]] = {}
+        self._sample_mixing = bool(getattr(dataset, "_sample_mixing", False))
+        self._fragments: dict[
+            int, dict[int, tuple[dict[str, list[Any]], bool, int | None]]
+        ] = {}
         self._fragment_counts: dict[int, int] = {}
         self._next_sequence = 0
         self._next_fragment = 0
         self._expected_sequence = self._context.Value("q", 0)
         self._reorder_slots = self._context.BoundedSemaphore(buffer_size)
+        self._source_pending: list[dict[str, list[Any]]] = []
+        self._mixed_plan: list[int] = []
+        if self._sample_mixing:
+            from .concat_dataset import _FenwickTree
+
+            self._source_pending = [
+                {column: [] for column in dataset.column_names}
+                for _ in dataset._source_specs
+            ]
+            self._selector_tree = _FenwickTree(dataset._concat_selector_remaining)
+            self._selector_position = dataset._concat_selector_position
 
         dataset._clear_sync_cache()
         for worker_index in range(num_workers):
@@ -70,6 +84,8 @@ class PrefetchLoader:
 
     def get(self, timeout: float | None = None) -> dict[str, list[Any]]:
         """Return one full batch, blocking until enough decoded rows exist."""
+        if self._sample_mixing:
+            return self._get_mixed(timeout)
         deadline = None if timeout is None else time.monotonic() + timeout
         while len(self._pending[self.dataset.column_names[0]]) < self.batch_size:
             if self._promote_next_fragment():
@@ -89,6 +105,61 @@ class PrefetchLoader:
             del self._pending[column][:rows]
         return batch
 
+    def _get_mixed(self, timeout: float | None) -> dict[str, list[Any]]:
+        """Assemble one batch from deterministic per-sample source choices."""
+        from .concat_dataset import _stable_uint
+
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if not self._mixed_plan:
+            rows = min(self.batch_size, self._selector_tree.total)
+            for _ in range(rows):
+                draw = (
+                    _stable_uint(
+                        self.dataset.seed,
+                        self.dataset.epoch,
+                        "sample-source",
+                        self._selector_position,
+                    )
+                    % self._selector_tree.total
+                )
+                source_index = self._selector_tree.find_by_offset(draw)
+                self._selector_tree.add(source_index, -1)
+                self._mixed_plan.append(source_index)
+                self._selector_position += 1
+        if not self._mixed_plan:
+            self.close()
+            raise StopIteration
+
+        required = [0] * len(self._source_pending)
+        for source_index in self._mixed_plan:
+            required[source_index] += 1
+        while any(
+            len(self._source_pending[index][self.dataset.column_names[0]]) < count
+            for index, count in enumerate(required)
+        ):
+            if self._promote_next_fragment():
+                continue
+            if self._finished_workers == self.num_workers:
+                self.close()
+                raise RuntimeError("Dataset ended before satisfying the deterministic source plan")
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            self._receive(remaining)
+
+        offsets = [0] * len(self._source_pending)
+        batch = {column: [] for column in self.dataset.column_names}
+        for source_index in self._mixed_plan:
+            offset = offsets[source_index]
+            source = self._source_pending[source_index]
+            for column in batch:
+                batch[column].append(source[column][offset])
+            offsets[source_index] += 1
+        for source_index, rows in enumerate(offsets):
+            if rows:
+                for column in self.dataset.column_names:
+                    del self._source_pending[source_index][column][:rows]
+        self._mixed_plan.clear()
+        return batch
+
     def _receive(self, timeout: float | None) -> None:
         while self._finished_workers < self.num_workers:
             try:
@@ -96,8 +167,12 @@ class PrefetchLoader:
             except queue.Empty:
                 raise TimeoutError("Timed out waiting for a prepared batch") from None
             if kind == "fragment":
-                sequence, fragment, batch, uses_reorder_slot = payload
-                self._fragments.setdefault(sequence, {})[fragment] = (batch, uses_reorder_slot)
+                sequence, fragment, batch, uses_reorder_slot, source_index = payload
+                self._fragments.setdefault(sequence, {})[fragment] = (
+                    batch,
+                    uses_reorder_slot,
+                    source_index,
+                )
                 return
             if kind == "chunk_done":
                 sequence, fragments = payload
@@ -112,9 +187,14 @@ class PrefetchLoader:
         fragments = self._fragments.get(self._next_sequence, {})
         stored = fragments.get(self._next_fragment)
         if stored is not None:
-            batch, uses_reorder_slot = stored
-            for column in self._pending:
-                self._pending[column].extend(batch[column])
+            batch, uses_reorder_slot, source_index = stored
+            destination = (
+                self._source_pending[source_index]
+                if self._sample_mixing and source_index is not None
+                else self._pending
+            )
+            for column in destination:
+                destination[column].extend(batch[column])
             del fragments[self._next_fragment]
             self._next_fragment += 1
             if uses_reorder_slot:

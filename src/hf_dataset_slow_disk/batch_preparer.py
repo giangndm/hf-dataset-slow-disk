@@ -29,6 +29,11 @@ def fill_batch_buffer(
             if prepared is None:
                 break
             for scheduled in prepared.chunks:
+                source_index = (
+                    dataset._source_for_chunk(scheduled.chunk_index)
+                    if getattr(dataset, "_sample_mixing", False)
+                    else None
+                )
                 rows = dataset._read_chunk(
                     scheduled.chunk_index,
                     local_path=prepared.local_path,
@@ -42,7 +47,16 @@ def fill_batch_buffer(
                     if uses_reorder_slot:
                         reorder_slots.acquire()
                     result_queue.put(
-                        ("fragment", (scheduled.sequence, fragments, payload, uses_reorder_slot))
+                        (
+                            "fragment",
+                            (
+                                scheduled.sequence,
+                                fragments,
+                                payload,
+                                uses_reorder_slot,
+                                source_index,
+                            ),
+                        )
                     )
                     fragments += 1
                 result_queue.put(("chunk_done", (scheduled.sequence, fragments)))
