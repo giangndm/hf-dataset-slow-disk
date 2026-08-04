@@ -251,6 +251,83 @@ dataset.close()
 of rows inside each chunk. It automatically restarts the integrated workers so
 they fill the buffer using the new schedule.
 
+## Deterministic shuffle and exact resume
+
+The output order is deterministic even when `num_workers > 1`. Every scheduled
+row group receives a monotonically increasing sequence number. Workers may
+finish out of order, but the pipeline releases fragments to the batch assembler
+only in sequence order. A bounded semaphore limits out-of-order fragments, while
+the next required sequence can always enter the result queue to avoid deadlock.
+Worker timing therefore does not change sample or batch order or bypass the
+configured memory bound.
+
+For a fixed dataset revision and configuration, sample order is determined by:
+
+- the resolved Hub commit revision;
+- selected files, split, and `max_samples`;
+- `seed` and `epoch`;
+- chunk and within-chunk shuffle settings;
+- `batch_size`;
+- the installed library version.
+
+`num_workers`, `buffer_size`, and `parquet_buffer_size` affect throughput and
+memory usage, but not output order.
+
+Save the following values in a training checkpoint:
+
+```python
+dataset_state = {
+    "revision": dataset.revision,
+    "seed": dataset.seed,
+    "epoch": epoch,
+    "completed_batches": completed_batches,
+    "batch_size": dataset.batch_size,
+}
+```
+
+Resume from the first unconsumed batch as follows:
+
+```python
+dataset = load_dataset(
+    "capleaf/viVoice",
+    split="train",
+    revision=checkpoint["dataset"]["revision"],
+    seed=checkpoint["dataset"]["seed"],
+    batch_size=checkpoint["dataset"]["batch_size"],
+    num_workers=4,              # May differ from the original run.
+    parquet_buffer_size=2,      # May differ from the original run.
+    buffer_size=8,              # May differ from the original run.
+).shuffle(seed=checkpoint["dataset"]["seed"])
+
+dataset.set_epoch(checkpoint["dataset"]["epoch"])
+dataset.skip_batches(checkpoint["dataset"]["completed_batches"])
+
+try:
+    for batch in dataset.iter_batches():
+        train_step(batch)
+finally:
+    dataset.close()
+```
+
+`skip_batches(n)` treats `n` as an absolute offset from the beginning of the
+current epoch. It restarts the pipeline and skips exactly `n * batch_size`
+samples in deterministic output order. Completely skipped chunks are neither
+downloaded nor decoded. If the offset lands inside a shuffled chunk, the worker
+reconstructs the same deterministic row order, removes the consumed prefix,
+and decodes only the remaining audio.
+
+Important resume rules:
+
+- Call `set_epoch()` before `skip_batches()` because changing the epoch resets
+  the skip offset to zero.
+- Count a batch as completed only after the training step and checkpoint state
+  that must be atomic with it have succeeded.
+- `len(dataset)` remains the full epoch size; it is not reduced by
+  `skip_batches()`.
+- Skipping past the final batch produces an exhausted iterator.
+- Changing the dataset revision, seed, selected files, `max_samples`, shuffle
+  flags, or batch size invalidates an exact-resume offset.
+
 ## Public API
 
 The main public objects are:
@@ -261,6 +338,7 @@ The main public objects are:
 - `Audio`
 - `cast_column()`
 - `shuffle()` and `set_epoch()`
+- `skip_batches()` for deterministic resume
 - Indexing, slicing, and `iter_chunks()`
 - Integrated blocking `get()` and `iter_batches()`
 

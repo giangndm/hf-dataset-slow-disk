@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import multiprocessing
 import queue
+import time
 from typing import Any, Iterator
 
 from .batch_preparer import fill_batch_buffer
@@ -35,12 +36,25 @@ class PrefetchLoader:
         self._finished_workers = 0
         self._closed = False
         self._pending = {column: [] for column in dataset.column_names}
+        self._fragments: dict[int, dict[int, tuple[dict[str, list[Any]], bool]]] = {}
+        self._fragment_counts: dict[int, int] = {}
+        self._next_sequence = 0
+        self._next_fragment = 0
+        self._expected_sequence = self._context.Value("q", 0)
+        self._reorder_slots = self._context.BoundedSemaphore(buffer_size)
 
         dataset._clear_sync_cache()
         for worker_index in range(num_workers):
             worker = self._context.Process(
                 target=fill_batch_buffer,
-                args=(dataset, self._prepared, self._results, batch_size),
+                args=(
+                    dataset,
+                    self._prepared,
+                    self._results,
+                    batch_size,
+                    self._reorder_slots,
+                    self._expected_sequence,
+                ),
                 name=f"slow-dataset-batch-{worker_index}",
                 daemon=True,
             )
@@ -56,10 +70,14 @@ class PrefetchLoader:
 
     def get(self, timeout: float | None = None) -> dict[str, list[Any]]:
         """Return one full batch, blocking until enough decoded rows exist."""
+        deadline = None if timeout is None else time.monotonic() + timeout
         while len(self._pending[self.dataset.column_names[0]]) < self.batch_size:
+            if self._promote_next_fragment():
+                continue
             if self._finished_workers == self.num_workers:
                 break
-            self._receive(timeout)
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            self._receive(remaining)
 
         pending_rows = len(self._pending[self.dataset.column_names[0]])
         if pending_rows == 0:
@@ -77,14 +95,45 @@ class PrefetchLoader:
                 kind, payload = self._results.get(timeout=timeout)
             except queue.Empty:
                 raise TimeoutError("Timed out waiting for a prepared batch") from None
-            if kind == "batch":
-                for column in self._pending:
-                    self._pending[column].extend(payload[column])
+            if kind == "fragment":
+                sequence, fragment, batch, uses_reorder_slot = payload
+                self._fragments.setdefault(sequence, {})[fragment] = (batch, uses_reorder_slot)
+                return
+            if kind == "chunk_done":
+                sequence, fragments = payload
+                self._fragment_counts[sequence] = fragments
                 return
             if kind == "error":
                 self.close()
                 raise RuntimeError(f"Background dataset stage failed:\n{payload}")
             self._finished_workers += 1
+
+    def _promote_next_fragment(self) -> bool:
+        fragments = self._fragments.get(self._next_sequence, {})
+        stored = fragments.get(self._next_fragment)
+        if stored is not None:
+            batch, uses_reorder_slot = stored
+            for column in self._pending:
+                self._pending[column].extend(batch[column])
+            del fragments[self._next_fragment]
+            self._next_fragment += 1
+            if uses_reorder_slot:
+                self._reorder_slots.release()
+            self._advance_completed_chunk()
+            return True
+        return self._advance_completed_chunk()
+
+    def _advance_completed_chunk(self) -> bool:
+        fragment_count = self._fragment_counts.get(self._next_sequence)
+        if fragment_count is None or self._next_fragment != fragment_count:
+            return False
+        self._fragment_counts.pop(self._next_sequence)
+        self._fragments.pop(self._next_sequence, None)
+        self._next_sequence += 1
+        self._next_fragment = 0
+        with self._expected_sequence.get_lock():
+            self._expected_sequence.value = self._next_sequence
+        return True
 
     def __iter__(self) -> Iterator[dict[str, list[Any]]]:
         while True:

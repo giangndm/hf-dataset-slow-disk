@@ -158,6 +158,8 @@ class Dataset:
         self._block_size = block_size
         self._repo_id = repo_id
         self._revision = revision
+        self.repo_id = repo_id
+        self.revision = revision
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.buffer_size = buffer_size
@@ -168,6 +170,7 @@ class Dataset:
         self._cached_rows: list[dict[str, Any]] = []
         self._prefetch_loader: PrefetchLoader | None = None
         self._prefetch_enabled = False
+        self._skip_batches = 0
         self.set_epoch(0)
         self._prefetch_enabled = True
         self._start_prefetch()
@@ -355,6 +358,7 @@ class Dataset:
         chunk_index: int,
         columns: Sequence[str] | None = None,
         local_path: str | None = None,
+        row_skip: int = 0,
     ) -> list[dict[str, Any]]:
         import pyarrow.parquet as pq
 
@@ -366,6 +370,7 @@ class Dataset:
             raise RuntimeError(f"Parquet chunk size changed: {chunk.path}, row group {chunk.row_group}")
         if self.shuffle_within_chunk:
             random.Random(self.seed + self.epoch * len(self.chunks) + chunk_index).shuffle(rows)
+        rows = rows[row_skip:]
         if self.decode_audio and self.audio_column and self.audio_column in table.column_names:
             for row in rows:
                 try:
@@ -393,6 +398,7 @@ class Dataset:
             new schedule.
         """
         self.epoch = epoch
+        self._skip_batches = 0
         chunks_by_path: dict[str, list[int]] = {}
         path_order: list[str] = []
         for chunk_index, chunk in enumerate(self.chunks):
@@ -408,6 +414,30 @@ class Dataset:
         for chunk_index in order:
             self._chunk_offsets.append(self._chunk_offsets[-1] + self.chunks[chunk_index].rows)
         self._restart_prefetch()
+
+    def skip_batches(self, batches: int) -> Dataset:
+        """Restart the current epoch after deterministically skipping batches.
+
+        Args:
+            batches: Number of complete ``batch_size`` batches already consumed
+                in the current epoch.
+
+        Returns:
+            This dataset instance, ready to produce the first unconsumed batch.
+
+        Raises:
+            ValueError: If ``batches`` is negative.
+
+        Notes:
+            Fully skipped chunks are not downloaded or decoded. For exact
+            resume, restore the same dataset revision, seed, epoch, batch size,
+            and shuffle configuration before calling this method.
+        """
+        if batches < 0:
+            raise ValueError("batches must be non-negative")
+        self._skip_batches = batches
+        self._restart_prefetch()
+        return self
 
     def shuffle(self, seed: int | None = None, **_: Any) -> Dataset:
         """Enable locality-preserving deterministic shuffle in place.
@@ -499,8 +529,8 @@ class Dataset:
         """Get one batch from the integrated background prefetch buffer.
 
         Args:
-            timeout: Maximum seconds to wait for each worker queue receive.
-                ``None`` waits indefinitely.
+            timeout: Maximum total seconds for this call to wait for a complete
+                batch. ``None`` waits indefinitely.
 
         Returns:
             A column-oriented decoded batch containing ``batch_size`` samples,

@@ -19,6 +19,8 @@ def fill_batch_buffer(
     prepared_queue: Any,
     result_queue: Any,
     batch_size: int,
+    reorder_slots: Any,
+    expected_sequence: Any,
 ) -> None:
     """Consume local Parquet tasks, decode their chunks, and emit batches."""
     try:
@@ -26,10 +28,24 @@ def fill_batch_buffer(
             prepared: PreparedParquet | None = prepared_queue.get()
             if prepared is None:
                 break
-            for chunk_index in prepared.chunk_indices:
-                rows = dataset._read_chunk(chunk_index, local_path=prepared.local_path)
+            for scheduled in prepared.chunks:
+                rows = dataset._read_chunk(
+                    scheduled.chunk_index,
+                    local_path=prepared.local_path,
+                    row_skip=scheduled.skip_rows,
+                )
+                fragments = 0
                 for start in range(0, len(rows), batch_size):
-                    result_queue.put(("batch", batch_rows(rows[start : start + batch_size], dataset.column_names)))
+                    payload = batch_rows(rows[start : start + batch_size], dataset.column_names)
+                    with expected_sequence.get_lock():
+                        uses_reorder_slot = scheduled.sequence != expected_sequence.value
+                    if uses_reorder_slot:
+                        reorder_slots.acquire()
+                    result_queue.put(
+                        ("fragment", (scheduled.sequence, fragments, payload, uses_reorder_slot))
+                    )
+                    fragments += 1
+                result_queue.put(("chunk_done", (scheduled.sequence, fragments)))
     except BaseException:
         result_queue.put(("error", traceback.format_exc()))
     finally:
