@@ -56,6 +56,15 @@ def fill_batch_buffer(
                 fragments = 0
                 for start in range(0, len(rows), batch_size):
                     payload = batch_rows(rows[start : start + batch_size], dataset.column_names)
+                    if dataset.collate_fn is not None:
+                        payload = dataset.collate_fn(payload)
+                        if list(payload) != dataset.column_names:
+                            raise ValueError(
+                                "collate_fn must preserve dataset columns and their order; "
+                                f"expected {dataset.column_names!r}, got {list(payload)!r}"
+                            )
+                        if any(len(values) != len(rows[start : start + batch_size]) for values in payload.values()):
+                            raise ValueError("collate_fn must preserve the batch row count")
                     uses_reorder_slot = _acquire_reorder_slot(
                         scheduled.sequence, reorder_slots, expected_sequence
                     )

@@ -41,6 +41,10 @@ def _mark_source_b(row):
     return {"id": row["id"], "source": "b"}
 
 
+def _double_batch_ids(batch):
+    return {"id": [value * 2 for value in batch["id"]], "audio": batch["audio"]}
+
+
 def _parquet(tmp_path):
     path = tmp_path / "samples.parquet"
     pq.write_table(pa.table({"id": list(range(12)), "audio": [_wav()] * 12}), path, row_group_size=4)
@@ -120,6 +124,16 @@ def test_process_prefetch_fills_bounded_batch_buffer(tmp_path):
     assert sorted(ids) == list(range(12))
     assert [len(batch["id"]) for batch in batches] == [3, 3, 3, 3]
     assert all(batch["audio"][0]["sampling_rate"] == 16_000 for batch in batches)
+
+
+def test_process_workers_apply_batch_collate_fn(tmp_path):
+    dataset = Dataset.from_parquet(
+        _parquet(tmp_path), decode_audio=False, batch_size=3, num_workers=2,
+        collate_fn=_double_batch_ids,
+    )
+    batches = list(dataset)
+    dataset.close()
+    assert [value for batch in batches for value in batch["id"]] == [value * 2 for value in range(12)]
 
 
 def test_workers_start_only_when_batch_iteration_begins(tmp_path):

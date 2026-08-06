@@ -127,6 +127,13 @@ Audio is decoded inside workers, before transformed rows enter the decoded
 buffer. `sampling_rate` validates the source rate; the library does not
 resample implicitly.
 
+An optional `collate_fn` runs on decoded column-oriented fragments inside each
+worker. It must be process-pickleable and preserve column names, order, and row
+count. Fragment size is at most `batch_size` and follows Parquet row-group
+boundaries, so it need not equal the final consumer batch. Expensive state
+should be initialized lazily per worker with internal threads limited to avoid
+oversubscription.
+
 ```python
 from hf_dataset_slow_disk import Audio
 

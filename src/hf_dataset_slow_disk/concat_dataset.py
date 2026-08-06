@@ -8,7 +8,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
-from .dataset import Dataset, ParquetChunk, _decode_audio
+from .dataset import CollateFn, Dataset, ParquetChunk, _decode_audio
 
 TransformFn = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -122,6 +122,7 @@ class ConcatDataset(Dataset):
         parquet_buffer_size: int | None = None,
         transform_fns: Sequence[TransformFn | None] | None = None,
         column_names: Sequence[str] | None = None,
+        collate_fn: CollateFn | None = None,
     ) -> None:
         flattened = _flatten_datasets(datasets)
         if not flattened:
@@ -174,6 +175,7 @@ class ConcatDataset(Dataset):
                 if parquet_buffer_size is None
                 else parquet_buffer_size
             ),
+            collate_fn=collate_fn,
             revision=self.fingerprint,
         )
 
@@ -316,6 +318,7 @@ def concatenate_datasets(
     parquet_buffer_size: int | None = None,
     transform_fns: Sequence[TransformFn | None] | None = None,
     column_names: Sequence[str] | None = None,
+    collate_fn: CollateFn | None = None,
 ) -> ConcatDataset:
     """Create one deterministic slow-disk dataset from multiple datasets.
 
@@ -331,6 +334,7 @@ def concatenate_datasets(
         parquet_buffer_size=parquet_buffer_size,
         transform_fns=transform_fns,
         column_names=column_names,
+        collate_fn=collate_fn,
     )
 
 

@@ -13,7 +13,7 @@ import random
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 FileList = str | Path | Sequence[str | Path]
 DataFiles = FileList | Mapping[str, FileList] | None
+CollateFn = Callable[[dict[str, list[Any]]], dict[str, list[Any]]]
 _LOGGER = logging.getLogger("hf_dataset_slow_disk")
 _MANIFEST_FORMAT_VERSION = 3
 
@@ -140,6 +141,7 @@ class Dataset:
         num_workers: int = 1,
         buffer_size: int = 8,
         parquet_buffer_size: int = 2,
+        collate_fn: CollateFn | None = None,
         repo_id: str | None = None,
         revision: str | None = None,
     ) -> None:
@@ -168,6 +170,7 @@ class Dataset:
         self.num_workers = num_workers
         self.buffer_size = buffer_size
         self.parquet_buffer_size = parquet_buffer_size
+        self.collate_fn = collate_fn
         self._pid = os.getpid()
         self._filesystem: Any | None = None
         self._cached_chunk_index = -1
@@ -192,6 +195,7 @@ class Dataset:
         num_workers: int = 1,
         buffer_size: int = 8,
         parquet_buffer_size: int = 2,
+        collate_fn: CollateFn | None = None,
     ) -> Dataset:
         """Create a lazy dataset from one or more local Parquet files.
 
@@ -232,6 +236,7 @@ class Dataset:
             num_workers=num_workers,
             buffer_size=buffer_size,
             parquet_buffer_size=parquet_buffer_size,
+            collate_fn=collate_fn,
         )
 
     @classmethod
@@ -252,6 +257,7 @@ class Dataset:
         num_workers: int = 1,
         buffer_size: int = 8,
         parquet_buffer_size: int = 2,
+        collate_fn: CollateFn | None = None,
     ) -> Dataset:
         """Create a lazy dataset from Parquet files on Hugging Face Hub.
 
@@ -310,6 +316,7 @@ class Dataset:
             num_workers=num_workers,
             buffer_size=buffer_size,
             parquet_buffer_size=parquet_buffer_size,
+            collate_fn=collate_fn,
             repo_id=repo_id,
             revision=resolved_revision,
         )
@@ -680,6 +687,7 @@ def load_dataset(
     num_workers: int = 1,
     buffer_size: int = 8,
     parquet_buffer_size: int = 2,
+    collate_fn: CollateFn | None = None,
 ) -> Dataset | DatasetDict:
     """Load local or Hugging Face Hub Parquet data lazily.
 
@@ -732,6 +740,7 @@ def load_dataset(
         "num_workers": num_workers,
         "buffer_size": buffer_size,
         "parquet_buffer_size": parquet_buffer_size,
+        "collate_fn": collate_fn,
     }
     local = path == "parquet" or Path(path).expanduser().exists()
     if local:

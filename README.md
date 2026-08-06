@@ -43,6 +43,10 @@ Workers start lazily on the first `get()` or when dataset iteration begins.
 Defaults are one worker, an eight-batch decoded buffer, and a
 two-file Parquet buffer.
 
+An optional process-pickleable `collate_fn(batch)` runs on decoded column-oriented
+batches inside each background worker. It must preserve column names, order, and
+row count, allowing CPU preprocessing to overlap model execution.
+
 ## Core API
 
 ```python
