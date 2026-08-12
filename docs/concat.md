@@ -62,7 +62,8 @@ input dataset.
 ## Non-goals
 
 - Globally uniform sample-level shuffle across physical chunks.
-- Automatic oversampling or undersampling.
+- Automatic oversampling or undersampling. Use ``repeat=N`` when loading a
+  source to intentionally repeat each of its chunks before concatenation.
 - Automatic column unions or missing-value insertion.
 - Implicit audio resampling.
 - Simultaneously retaining decoded data from an unbounded number of chunks.
@@ -78,7 +79,7 @@ source selection.
 from hf_dataset_slow_disk import concatenate_datasets, load_dataset
 
 vivoice = load_dataset("capleaf/viVoice", split="train")
-other = load_dataset("org/other-audio", split="train")
+other = load_dataset("org/other-audio", split="train", repeat=3)
 local = load_dataset("parquet", data_files="local.parquet", split="train")
 
 dataset = concatenate_datasets(

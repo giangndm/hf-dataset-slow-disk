@@ -107,6 +107,7 @@ class Dataset:
             disable special audio handling.
         decode_audio: Decode audio when a chunk is materialized.
         sampling_rate: Optional required audio sampling rate.
+        repeat: Number of times to expose every chunk per epoch.
         shuffle_chunks: Shuffle row-group order for each epoch.
         shuffle_within_chunk: Shuffle rows independently inside each chunk.
         seed: Base seed used for deterministic shuffling.
@@ -132,6 +133,7 @@ class Dataset:
         audio_column: str | None = "audio",
         decode_audio: bool = True,
         sampling_rate: int | None = None,
+        repeat: int = 1,
         shuffle_chunks: bool = False,
         shuffle_within_chunk: bool = False,
         seed: int = 42,
@@ -147,9 +149,14 @@ class Dataset:
     ) -> None:
         if not chunks:
             raise ValueError("Parquet sources contain no rows")
+        if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat <= 0:
+            raise ValueError("repeat must be a positive integer")
         if min(batch_size, num_workers, buffer_size, parquet_buffer_size) <= 0:
             raise ValueError("batch_size, num_workers, buffer_size, and parquet_buffer_size must be positive")
-        self.chunks = list(chunks)
+        # Repeat logical chunk occurrences before the epoch schedule is built.
+        # This keeps storage metadata immutable and reuses the same Parquet files.
+        self.repeat = repeat
+        self.chunks = list(chunks) * repeat
         self.column_names = list(column_names)
         self.features = {name: None for name in self.column_names}
         self.audio_column = audio_column
@@ -190,6 +197,7 @@ class Dataset:
         audio_column: str | None = "audio",
         decode_audio: bool = True,
         sampling_rate: int | None = None,
+        repeat: int = 1,
         max_samples: int | None = None,
         batch_size: int = 8,
         num_workers: int = 1,
@@ -204,6 +212,8 @@ class Dataset:
             audio_column: Column to decode as audio, or ``None`` to disable it.
             decode_audio: Decode audio while materializing each chunk.
             sampling_rate: Optional required source sampling rate.
+            repeat: Number of times to expose every chunk per epoch. Repeated
+                chunks are scheduled before shuffling and reuse the same files.
             max_samples: Expose at most this many rows from the file prefix.
             batch_size: Samples returned by integrated batch access.
             num_workers: Background Parquet read and audio decode processes.
@@ -232,6 +242,7 @@ class Dataset:
             audio_column=audio_column,
             decode_audio=decode_audio,
             sampling_rate=sampling_rate,
+            repeat=repeat,
             batch_size=batch_size,
             num_workers=num_workers,
             buffer_size=buffer_size,
@@ -253,6 +264,7 @@ class Dataset:
         audio_column: str | None = "audio",
         decode_audio: bool = True,
         sampling_rate: int | None = None,
+        repeat: int = 1,
         batch_size: int = 8,
         num_workers: int = 1,
         buffer_size: int = 8,
@@ -274,6 +286,8 @@ class Dataset:
             audio_column: Column to decode as audio, or ``None`` to disable it.
             decode_audio: Decode audio while materializing each chunk.
             sampling_rate: Optional required source sampling rate.
+            repeat: Number of times to expose every chunk per epoch. Repeated
+                chunks are scheduled before shuffling and reuse the Hub cache.
             batch_size: Samples returned by integrated batch access.
             num_workers: Background Parquet read and audio decode processes.
             buffer_size: Maximum decoded batches waiting for the consumer.
@@ -311,6 +325,7 @@ class Dataset:
             block_size=block_size,
             audio_column=audio_column,
             decode_audio=decode_audio,
+            repeat=repeat,
             sampling_rate=sampling_rate,
             batch_size=batch_size,
             num_workers=num_workers,
@@ -683,6 +698,7 @@ def load_dataset(
     audio_column: str | None = "audio",
     decode_audio: bool = True,
     sampling_rate: int | None = None,
+    repeat: int = 1,
     batch_size: int = 8,
     num_workers: int = 1,
     buffer_size: int = 8,
@@ -711,6 +727,8 @@ def load_dataset(
         decode_audio: Decode audio when workers materialize a chunk.
         sampling_rate: Optional required source audio sampling rate. This does
             not perform resampling.
+        repeat: Number of times to expose every chunk per epoch. This is useful
+            for intentionally oversampling one source before concatenation.
         batch_size: Samples returned by each integrated ``get()`` call.
         num_workers: Background processes used for Parquet I/O and audio decode.
             The default is one worker.
@@ -736,6 +754,7 @@ def load_dataset(
         "audio_column": audio_column,
         "decode_audio": decode_audio,
         "sampling_rate": sampling_rate,
+        "repeat": repeat,
         "batch_size": batch_size,
         "num_workers": num_workers,
         "buffer_size": buffer_size,

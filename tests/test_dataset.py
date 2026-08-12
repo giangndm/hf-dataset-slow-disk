@@ -114,6 +114,35 @@ def test_max_samples_can_end_inside_a_chunk(tmp_path):
     assert dataset["id"] == list(range(6))
 
 
+def test_repeat_expands_chunks_before_shuffle_and_balances_concat(tmp_path):
+    path = _parquet(tmp_path)
+    repeated = Dataset.from_parquet(
+        path, decode_audio=False, repeat=3, batch_size=4, num_workers=1
+    ).shuffle(seed=7)
+    assert repeated.repeat == 3
+    assert len(repeated.chunks) == 9
+    assert len(repeated) == 36
+    values = [row["id"] for row in repeated.iter_rows()]
+    assert {value: values.count(value) for value in range(12)} == {value: 3 for value in range(12)}
+    repeated.set_epoch(0)
+    assert [row["id"] for row in repeated.iter_rows()] == values
+
+    regular = load_dataset("parquet", data_files=path, split="train", decode_audio=False)
+    combined = concatenate_datasets([repeated, regular], batch_size=6, num_workers=1).shuffle(seed=11)
+    combined_values = [value for batch in combined for value in batch["id"]]
+    assert len(combined_values) == 48
+    assert {value: combined_values.count(value) for value in range(12)} == {value: 4 for value in range(12)}
+    combined.close()
+    repeated.close()
+    regular.close()
+
+
+@pytest.mark.parametrize("repeat", [0, -1, True, 1.5])
+def test_repeat_requires_a_positive_integer(tmp_path, repeat):
+    with pytest.raises(ValueError, match="repeat must be a positive integer"):
+        Dataset.from_parquet(_parquet(tmp_path), decode_audio=False, repeat=repeat)
+
+
 def test_process_prefetch_fills_bounded_batch_buffer(tmp_path):
     dataset = Dataset.from_parquet(
         _parquet(tmp_path), decode_audio=True, batch_size=3, num_workers=2, buffer_size=2

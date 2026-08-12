@@ -360,6 +360,7 @@ def _datasets_from_specs(dataset: ConcatDataset) -> list[Dataset]:
         item.decode_audio = dataset.decode_audio
         item.sampling_rate = dataset.sampling_rate
         item.shuffle_chunks = dataset.shuffle_chunks
+        item.repeat = 1
         item.shuffle_within_chunk = dataset.shuffle_within_chunk
         item.seed = dataset.seed
         item.batch_size = dataset.batch_size

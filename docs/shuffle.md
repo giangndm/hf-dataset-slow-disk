@@ -38,7 +38,9 @@ seed. Calling `set_epoch()` resets the next batch index to zero.
 ## Individual datasets
 
 An individual dataset shuffles physical chunk order and then shuffles rows
-within each chunk. This preserves slow-disk locality; it is not a uniform
+within each chunk. ``repeat=N`` expands every logical chunk to ``N`` scheduled
+occurrences before this shuffle, so repeated occurrences can receive different
+chunk-local row orders. This preserves slow-disk locality; it is not a uniform
 sample permutation across the entire dataset.
 
 Every chunk has a deterministic sequence number. Workers may decode chunks out

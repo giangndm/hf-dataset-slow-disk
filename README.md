@@ -65,7 +65,10 @@ from hf_dataset_slow_disk import (
 - `set_batch_idx(batch_idx)` restores the next training batch.
 - `for batch in dataset`, `get()`, and `iter_batches()` consume batches.
 - `iter_rows()` performs synchronous sample-by-sample iteration.
-- `concatenate_datasets()` mixes compatible sources without oversampling.
+- `repeat=N` intentionally repeats each chunk N times before shuffle, useful
+  for balancing an underrepresented source before concatenation.
+- `concatenate_datasets()` mixes compatible sources with their configured
+  weights.
 - `cast_column()` configures lazy audio decoding.
 
 ## Documentation
