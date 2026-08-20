@@ -155,6 +155,17 @@ def test_process_prefetch_fills_bounded_batch_buffer(tmp_path):
     assert all(batch["audio"][0]["sampling_rate"] == 16_000 for batch in batches)
 
 
+def test_process_prefetch_bounds_transport_queue(tmp_path):
+    dataset = Dataset.from_parquet(
+        _parquet(tmp_path), decode_audio=True, batch_size=3, num_workers=2, buffer_size=2
+    )
+    batches = dataset.iter_batches()
+    next(batches)
+    assert dataset._prefetch_loader is not None
+    assert dataset._prefetch_loader._results._maxsize == 2
+    dataset.close()
+
+
 def test_process_workers_apply_batch_collate_fn(tmp_path):
     dataset = Dataset.from_parquet(
         _parquet(tmp_path), decode_audio=False, batch_size=3, num_workers=2,
@@ -451,6 +462,20 @@ def test_concat_is_deterministic_resumable_and_worker_independent(tmp_path):
     assert set(baseline) == set(range(7)) | set(range(100, 111))
     assert read(3) == baseline
     assert read(2, batch_idx=2) == baseline[8:]
+
+
+def test_concat_chunk_shuffle_can_disable_sample_mixing(tmp_path):
+    paths = _parquet_shards(tmp_path)[:2]
+    sources = [Dataset.from_parquet(path, decode_audio=False, batch_size=2) for path in paths]
+    combined = concatenate_datasets(sources, batch_size=2, num_workers=1, buffer_size=1)
+    combined.shuffle(seed=7, sample_mixing=False)
+
+    assert combined._sample_mixing is False
+    assert sorted(sample_id for batch in combined for sample_id in batch["id"]) == list(range(8))
+
+    combined.close()
+    for source in sources:
+        source.close()
 
 
 def test_nested_concat_matches_flat_concat(tmp_path):

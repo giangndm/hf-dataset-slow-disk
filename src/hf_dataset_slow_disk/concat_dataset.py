@@ -153,6 +153,7 @@ class ConcatDataset(Dataset):
         self.source_fingerprints = tuple(_source_fingerprint(source) for source in self._source_specs)
         self.fingerprint = _concat_fingerprint(self.source_fingerprints)
         self.shuffle_strategy = "weighted_samples"
+        self.sample_mixing = True
         self._sample_mixing = False
         self._source_row_counts = tuple(
             sum(chunk.rows for chunk in source.chunks) for source in self._source_specs
@@ -179,6 +180,13 @@ class ConcatDataset(Dataset):
             revision=self.fingerprint,
         )
 
+    def shuffle(
+        self, seed: int | None = None, *, sample_mixing: bool = True, **kwargs: Any
+    ) -> ConcatDataset:
+        """Shuffle chunks, optionally avoiding unbounded cross-source pending rows."""
+        self.sample_mixing = sample_mixing
+        return super().shuffle(seed=seed, **kwargs)
+
     def set_epoch(self, epoch: int) -> None:
         """Build source cursors and reset deterministic sample mixing for an epoch."""
         self.epoch = epoch
@@ -200,7 +208,16 @@ class ConcatDataset(Dataset):
             self._restart_prefetch()
             return
 
-        self._sample_mixing = True
+        self._sample_mixing = self.sample_mixing
+        if not self._sample_mixing:
+            order = list(range(len(self.chunks)))
+            _stable_shuffle(order, self.seed, epoch, "chunks")
+            self._chunk_order = order
+            self._chunk_offsets = [0]
+            for chunk_index in order:
+                self._chunk_offsets.append(self._chunk_offsets[-1] + self.chunks[chunk_index].rows)
+            self._restart_prefetch()
+            return
 
         per_source: list[list[int]] = []
         global_index = 0
