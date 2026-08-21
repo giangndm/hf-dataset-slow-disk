@@ -308,43 +308,44 @@ every source.
 
 ## Runtime demand and buffering
 
-The selector plans enough source labels to cover the configured decoded batch
-buffer. A demand dispatcher counts the upcoming rows required from each source
-and requests only the physical chunks needed to satisfy that window.
+The selector plans up to four final mixed batches ahead. A demand dispatcher
+counts the rows required from each source and requests only the physical chunks
+needed to satisfy those plans. This window is currently an internal constant;
+making it configurable is intentionally deferred until its memory behaviour is
+validated in production.
 
 ```text
 sample selector plan
         |
         v
-per-source row demand
+per-source row locators
         |
         v
-shared Parquet downloader -> shared workers -> per-source decoded-row queues
-        |                                           |
-        +-------------------------------------------+
+shared Parquet cache -> one worker task per mixed batch
                               |
                               v
-                   deterministic batch assembler
+              final mixed batch, decoded on demand
 ```
 
-Workers may finish out of order. Results are reordered within each source
-cursor, while the global assembler consumes rows only in the selector's fixed
-source order. Worker timing therefore cannot affect output.
+Workers may finish out of order. Results are reordered by mixed-batch sequence,
+so worker timing cannot affect output.
 
-The implementation may retain one partially consumed decoded chunk for each
-source active in the upcoming selector window. The number of active sources is
-bounded by the number of planned rows, not by the total number of datasets.
-Queue and in-flight chunk memory must be documented separately.
+No decoded per-source pending queue is retained. Once a final batch is returned
+to the consumer, its waveforms are eligible for release. Arrow may still need
+to materialize one physical row group while selecting rows; this encoded-table
+overhead is separate from decoded-waveform memory.
 
-`transform_fn` runs in the worker before a row enters its source queue. Source
-queues therefore all expose the declared concat schema.
+`transform_fn` runs in the worker after a selected row is decoded and before it
+is inserted into the final mixed batch. The batch therefore exposes the
+declared concat schema.
 
 ## Slow-disk locality
 
-Sample-level source mixing does not mean sample-level random disk reads. Each
-source cursor still consumes its own shuffled row groups sequentially. Switching
-the selected source changes which already-decoded source queue supplies a row;
-it does not reread a Parquet row group for each sample.
+Sample-level source mixing does not create a full-epoch random-read schedule.
+Each source cursor still advances through its shuffled row groups sequentially.
+A batch can touch several row groups, and a later batch may reopen a row group
+if its source cursor is still within it; this is the deliberate I/O tradeoff
+that prevents retaining decoded audio not selected for the current batch.
 
 Only files required by the upcoming selector window are downloaded. Fully
 skipped source prefixes and sources not present in the current window are not
@@ -352,9 +353,9 @@ downloaded merely to build the global order.
 
 ## Batch assembly
 
-For each batch, the selector first produces up to `batch_size` source IDs. The
-assembler blocks until the next row is available from every selected source,
-then emits rows in exactly that selector order.
+For each batch, the selector first produces up to `batch_size` source IDs and
+their next row locators. A worker materializes those rows and emits them in
+exactly that selector order.
 
 One batch may therefore join rows across:
 

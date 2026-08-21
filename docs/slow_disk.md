@@ -74,6 +74,10 @@ Parquet preparation thread
 This matters for concatenation: input datasets remain metadata-only, and only
 the concat dataset creates a worker pipeline.
 
+When concatenation uses sample mixing, the runtime instead submits one planned
+final batch at a time directly to a decode worker. It does not retain decoded
+per-source row queues.
+
 ## Runtime settings
 
 | Parameter | Default | Purpose |
@@ -127,12 +131,12 @@ Audio is decoded inside workers, before transformed rows enter the decoded
 buffer. `sampling_rate` validates the source rate; the library does not
 resample implicitly.
 
-An optional `collate_fn` runs on decoded column-oriented fragments inside each
-worker. It must be process-pickleable and preserve column names, order, and row
-count. Fragment size is at most `batch_size` and follows Parquet row-group
-boundaries, so it need not equal the final consumer batch. Expensive state
-should be initialized lazily per worker with internal threads limited to avoid
-oversubscription.
+An optional `collate_fn` runs on decoded column-oriented work produced inside
+each worker. It must be process-pickleable and preserve column names, order,
+and row count. For sample-mixed concatenation it receives the final mixed
+batch; otherwise it receives a fragment of at most `batch_size` rows that
+follows Parquet row-group boundaries. Expensive state should be initialized
+lazily per worker with internal threads limited to avoid oversubscription.
 
 ```python
 from hf_dataset_slow_disk import Audio

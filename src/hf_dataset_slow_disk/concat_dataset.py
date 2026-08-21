@@ -48,6 +48,14 @@ class DatasetSource:
         )
 
 
+@dataclass(frozen=True)
+class MixedRowLocator:
+    """One row selected for a mixed batch before audio is decoded."""
+
+    chunk_index: int
+    row_index: int
+
+
 class _FenwickTree:
     """Mutable prefix-sum tree used for row-weighted source selection."""
 
@@ -244,10 +252,28 @@ class ConcatDataset(Dataset):
             decision += 1
 
         self._chunk_order = order
+        self._source_chunk_orders = tuple(tuple(indices) for indices in per_source)
         self._chunk_offsets = [0]
         for chunk_index in order:
             self._chunk_offsets.append(self._chunk_offsets[-1] + self.chunks[chunk_index].rows)
         self._restart_prefetch()
+
+    def _mixed_source_cursors(self) -> list[tuple[int, int]]:
+        """Return per-source (chunk-position, row-position) resume cursors."""
+        cursors: list[tuple[int, int]] = []
+        for source_index, consumed in enumerate(self._concat_consumed_rows):
+            remaining = consumed
+            chunk_position = 0
+            for chunk_index in self._source_chunk_orders[source_index]:
+                rows = self.chunks[chunk_index].rows
+                if remaining < rows:
+                    cursors.append((chunk_position, remaining))
+                    break
+                remaining -= rows
+                chunk_position += 1
+            else:
+                cursors.append((chunk_position, 0))
+        return cursors
 
     def set_batch_idx(self, batch_idx: int) -> ConcatDataset:
         """Seek to a deterministic mixed-batch position without performing I/O."""
@@ -324,6 +350,54 @@ class ConcatDataset(Dataset):
                     f"expected {self.column_names!r}, got {list(row)!r}"
                 )
         return rows
+
+    def _read_mixed_rows(self, locators: Sequence[MixedRowLocator]) -> dict[str, list[Any]]:
+        """Read and decode only rows selected for one final mixed batch.
+
+        A Parquet row group remains the physical read unit, but only selected
+        rows become Python objects or decoded waveforms.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        grouped: dict[int, list[tuple[int, int]]] = {}
+        for output_index, locator in enumerate(locators):
+            grouped.setdefault(locator.chunk_index, []).append((output_index, locator.row_index))
+        output: list[dict[str, Any] | None] = [None] * len(locators)
+        expected_columns = set(self.column_names)
+        for chunk_index, selections in grouped.items():
+            source_index, source_chunk_index = self._chunk_sources[chunk_index]
+            source = self._source_specs[source_index]
+            chunk = source.chunks[source_chunk_index]
+            with open(source.prepare(source_chunk_index), "rb") as stream:
+                table = pq.ParquetFile(stream).read_row_group(chunk.row_group)
+            logical_indices = [row_index for _, row_index in selections]
+            if any(not 0 <= row_index < chunk.rows for row_index in logical_indices):
+                raise RuntimeError(f"Invalid mixed row locator for {chunk.path}")
+            if self.shuffle_within_chunk:
+                order = list(range(chunk.rows))
+                _stable_shuffle(order, self.seed, self.epoch, f"rows:{source_index}:{source_chunk_index}")
+                physical_indices = [chunk.row_start + order[row_index] for row_index in logical_indices]
+            else:
+                physical_indices = [chunk.row_start + row_index for row_index in logical_indices]
+            rows = table.take(pa.array(physical_indices)).to_pylist()
+            for (output_index, _), row in zip(selections, rows, strict=True):
+                if self.decode_audio and self.audio_column and self.audio_column in table.column_names:
+                    try:
+                        row[self.audio_column] = _decode_audio(row[self.audio_column], self.sampling_rate)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        raise ValueError(f"Cannot decode audio in {chunk.path}: {error}") from error
+                if source.transform_fn is not None:
+                    row = source.transform_fn(row)
+                if set(row) != expected_columns:
+                    raise ValueError(
+                        "transform_fn must return exactly the configured columns; "
+                        f"expected {self.column_names!r}, got {list(row)!r}"
+                    )
+                output[output_index] = row
+        if any(row is None for row in output):
+            raise RuntimeError("Mixed batch did not materialize every planned row")
+        return {column: [row[column] for row in output] for column in self.column_names}  # type: ignore[index]
 
 
 def concatenate_datasets(

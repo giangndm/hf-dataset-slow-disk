@@ -464,6 +464,36 @@ def test_concat_is_deterministic_resumable_and_worker_independent(tmp_path):
     assert read(2, batch_idx=2) == baseline[8:]
 
 
+def test_sample_mixing_uses_final_batch_plans_without_source_pending(tmp_path):
+    left_path = tmp_path / "left-audio.parquet"
+    right_path = tmp_path / "right-audio.parquet"
+    pq.write_table(
+        pa.table({"id": list(range(12)), "audio": [_wav()] * 12}),
+        left_path,
+        row_group_size=12,
+    )
+    pq.write_table(
+        pa.table({"id": list(range(100, 112)), "audio": [_wav()] * 12}),
+        right_path,
+        row_group_size=12,
+    )
+    left = Dataset.from_parquet(left_path, batch_size=3)
+    right = Dataset.from_parquet(right_path, batch_size=3)
+    combined = concatenate_datasets(
+        [left, right], batch_size=3, num_workers=1, buffer_size=2
+    ).shuffle(seed=13)
+
+    batch = combined.get()
+
+    assert len(batch["id"]) == 3
+    assert all(audio["array"].shape == (160,) for audio in batch["audio"])
+    assert combined._prefetch_loader is not None
+    assert not hasattr(combined._prefetch_loader, "_source_pending")
+    combined.close()
+    left.close()
+    right.close()
+
+
 def test_concat_chunk_shuffle_can_disable_sample_mixing(tmp_path):
     paths = _parquet_shards(tmp_path)[:2]
     sources = [Dataset.from_parquet(path, decode_audio=False, batch_size=2) for path in paths]

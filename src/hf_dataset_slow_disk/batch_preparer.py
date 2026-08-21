@@ -86,3 +86,30 @@ def fill_batch_buffer(
         result_queue.put(("error", traceback.format_exc()))
     finally:
         result_queue.put(("done", None))
+
+
+def fill_mixed_batch_buffer(
+    dataset: Dataset,
+    plan_queue: Any,
+    result_queue: Any,
+) -> None:
+    """Materialize deterministic mixed-batch plans on demand."""
+    try:
+        while True:
+            task = plan_queue.get()
+            if task is None:
+                return
+            sequence, locators = task
+            payload = dataset._read_mixed_rows(locators)
+            if dataset.collate_fn is not None:
+                payload = dataset.collate_fn(payload)
+                if list(payload) != dataset.column_names:
+                    raise ValueError(
+                        "collate_fn must preserve dataset columns and their order; "
+                        f"expected {dataset.column_names!r}, got {list(payload)!r}"
+                    )
+                if any(len(values) != len(locators) for values in payload.values()):
+                    raise ValueError("collate_fn must preserve the batch row count")
+            result_queue.put(("mixed_batch", (sequence, payload)))
+    except BaseException:
+        result_queue.put(("error", traceback.format_exc()))

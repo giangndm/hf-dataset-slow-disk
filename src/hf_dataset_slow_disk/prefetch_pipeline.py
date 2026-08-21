@@ -7,9 +7,15 @@ import queue
 import time
 from typing import Any, Iterator
 
-from .batch_preparer import fill_batch_buffer
+from .batch_preparer import fill_batch_buffer, fill_mixed_batch_buffer
 from .dataset import Dataset
 from .parquet_preparer import ParquetPreparer
+
+
+# Keep at most four final mixed batches in flight.  This deliberately remains
+# an internal constant until the demand-driven runtime has proven stable in
+# production.
+MIX_PREFETCH_BATCHES = 4
 
 
 class PrefetchLoader:
@@ -40,6 +46,7 @@ class PrefetchLoader:
         self._workers: list[Any] = []
         self._finished_workers = 0
         self._closed = False
+        self._parquet: ParquetPreparer | None = None
         self._pending = {column: [] for column in dataset.column_names}
         self._sample_mixing = bool(getattr(dataset, "_sample_mixing", False))
         self._fragments: dict[
@@ -50,17 +57,28 @@ class PrefetchLoader:
         self._next_fragment = 0
         self._expected_sequence = self._context.Value("q", 0)
         self._reorder_slots = self._context.BoundedSemaphore(buffer_size)
-        self._source_pending: list[dict[str, list[Any]]] = []
-        self._mixed_plan: list[int] = []
+        self._mixed_plan_queue: Any | None = None
+        self._mixed_results: dict[int, dict[str, list[Any]]] = {}
+        self._mixed_next_sequence = 0
+        self._mixed_next_to_emit = 0
         if self._sample_mixing:
             from .concat_dataset import _FenwickTree
 
-            self._source_pending = [
-                {column: [] for column in dataset.column_names}
-                for _ in dataset._source_specs
-            ]
             self._selector_tree = _FenwickTree(dataset._concat_selector_remaining)
             self._selector_position = dataset._concat_selector_position
+            self._mixed_cursors = dataset._mixed_source_cursors()
+            self._mixed_plan_queue = self._context.Queue(maxsize=MIX_PREFETCH_BATCHES)
+            dataset._clear_sync_cache()
+            for worker_index in range(num_workers):
+                worker = self._context.Process(
+                    target=fill_mixed_batch_buffer,
+                    args=(dataset, self._mixed_plan_queue, self._results),
+                    name=f"slow-dataset-mixed-{worker_index}",
+                    daemon=True,
+                )
+                worker.start()
+                self._workers.append(worker)
+            return
 
         dataset._clear_sync_cache()
         for worker_index in range(num_workers):
@@ -111,15 +129,34 @@ class PrefetchLoader:
         return batch
 
     def _get_mixed(self, timeout: float | None) -> dict[str, list[Any]]:
-        """Assemble one batch from deterministic per-sample source choices."""
+        """Return one demand-decoded deterministic mixed batch."""
         from .concat_dataset import _stable_uint
 
         deadline = None if timeout is None else time.monotonic() + timeout
-        if not self._mixed_plan:
+        self._schedule_mixed_batches(_stable_uint)
+        if self._mixed_next_to_emit == self._mixed_next_sequence:
+            self.close()
+            raise StopIteration
+        while self._mixed_next_to_emit not in self._mixed_results:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            self._receive_mixed(remaining)
+        batch = self._mixed_results.pop(self._mixed_next_to_emit)
+        self._mixed_next_to_emit += 1
+        return batch
+
+    def _schedule_mixed_batches(self, stable_uint: Any) -> None:
+        from .concat_dataset import MixedRowLocator
+
+        assert self._mixed_plan_queue is not None
+        while (
+            self._mixed_next_sequence - self._mixed_next_to_emit < MIX_PREFETCH_BATCHES
+            and self._selector_tree.total
+        ):
+            locators = []
             rows = min(self.batch_size, self._selector_tree.total)
             for _ in range(rows):
                 draw = (
-                    _stable_uint(
+                    stable_uint(
                         self.dataset.seed,
                         self.dataset.epoch,
                         "sample-source",
@@ -128,42 +165,29 @@ class PrefetchLoader:
                     % self._selector_tree.total
                 )
                 source_index = self._selector_tree.find_by_offset(draw)
+                chunk_position, row_index = self._mixed_cursors[source_index]
+                chunk_index = self.dataset._source_chunk_orders[source_index][chunk_position]
+                locators.append(MixedRowLocator(chunk_index, row_index))
                 self._selector_tree.add(source_index, -1)
-                self._mixed_plan.append(source_index)
                 self._selector_position += 1
-        if not self._mixed_plan:
+                if row_index + 1 == self.dataset.chunks[chunk_index].rows:
+                    self._mixed_cursors[source_index] = (chunk_position + 1, 0)
+                else:
+                    self._mixed_cursors[source_index] = (chunk_position, row_index + 1)
+            self._mixed_plan_queue.put((self._mixed_next_sequence, tuple(locators)))
+            self._mixed_next_sequence += 1
+
+    def _receive_mixed(self, timeout: float | None) -> None:
+        try:
+            kind, payload = self._results.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError("Timed out waiting for a mixed batch") from None
+        if kind == "mixed_batch":
+            sequence, batch = payload
+            self._mixed_results[sequence] = batch
+        elif kind == "error":
             self.close()
-            raise StopIteration
-
-        required = [0] * len(self._source_pending)
-        for source_index in self._mixed_plan:
-            required[source_index] += 1
-        while any(
-            len(self._source_pending[index][self.dataset.column_names[0]]) < count
-            for index, count in enumerate(required)
-        ):
-            if self._promote_next_fragment():
-                continue
-            if self._finished_workers == self.num_workers:
-                self.close()
-                raise RuntimeError("Dataset ended before satisfying the deterministic source plan")
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-            self._receive(remaining)
-
-        offsets = [0] * len(self._source_pending)
-        batch = {column: [] for column in self.dataset.column_names}
-        for source_index in self._mixed_plan:
-            offset = offsets[source_index]
-            source = self._source_pending[source_index]
-            for column in batch:
-                batch[column].append(source[column][offset])
-            offsets[source_index] += 1
-        for source_index, rows in enumerate(offsets):
-            if rows:
-                for column in self.dataset.column_names:
-                    del self._source_pending[source_index][column][:rows]
-        self._mixed_plan.clear()
-        return batch
+            raise RuntimeError(f"Background dataset stage failed:\n{payload}")
 
     def _receive(self, timeout: float | None) -> None:
         while self._finished_workers < self.num_workers:
@@ -193,11 +217,7 @@ class PrefetchLoader:
         stored = fragments.get(self._next_fragment)
         if stored is not None:
             batch, uses_reorder_slot, source_index = stored
-            destination = (
-                self._source_pending[source_index]
-                if self._sample_mixing and source_index is not None
-                else self._pending
-            )
+            destination = self._pending
             for column in destination:
                 destination[column].extend(batch[column])
             del fragments[self._next_fragment]
@@ -232,10 +252,13 @@ class PrefetchLoader:
         if self._closed:
             return
         self._closed = True
-        self._parquet.close()
+        if self._parquet is not None:
+            self._parquet.close()
         for worker in self._workers:
             if worker.is_alive():
                 worker.terminate()
             worker.join()
         self._prepared.close()
         self._results.close()
+        if self._mixed_plan_queue is not None:
+            self._mixed_plan_queue.close()
